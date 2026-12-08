@@ -113,8 +113,6 @@ const webcamMarkers = {};
 let hiddenActvUnitNames = new Set();
 
 // Livelli Mappa e Stile
-let baseOSM, baseSat, nauticLayer;
-let baseOffline = null;          // mappa vettoriale locale (PMTiles); null se non disponibile
 let bvTemaScuroAttivo = false;   // flavor attualmente usato dalla mappa vettoriale
 let currentMapMode = 0; // 0: Base, 1: Satellitare
 
@@ -239,19 +237,329 @@ function tracciaApertura(urlVirtuale, titolo) {
     } catch (e) { /* il tracciamento non deve mai rompere l'app */ }
 }
 
+// ==========================================
+// MAPLIBRE GL: stili della mappa, helper e marker
+// ==========================================
+// MapLibre (tile da 512 px) ha lo zoom pari a quello di Leaflet meno 1. Per non toccare tutte le soglie
+// BV_ZOOM_* e i calcoli in metri, il resto del file ragiona ancora in "zoom Leaflet": bvZoom() e bvVaiA()
+// fanno la conversione.
+const BV_ZOFF = 1;
+const BV_PMTILES_URL = `${API_URL}/tiles/actv_venezia.pmtiles`;
+const BV_OFM_STILE_CHIARO = 'https://tiles.openfreemap.org/styles/liberty';
+const BV_OFM_STILE_SCURO = 'https://tiles.openfreemap.org/styles/dark';
+// font e sprite degli stili Protomaps (per ora dal CDN di Protomaps; si possono ospitare sul backend)
+const BV_PROTOMAPS_ASSETS = 'https://protomaps.github.io/basemaps-assets';
+
+let bvSorgenteBase = 'pmtiles';                 // 'pmtiles' (archivio sul backend) oppure 'ofm' (OpenFreeMap)
+const bvFallback = { pmtiles: false, ofm: false };   // true = sorgente risultata irraggiungibile in questa sessione
+const bvOfmStili = {};                          // cache degli stili OpenFreeMap scaricati
+const bvErroriSorgente = { protomaps: 0, openmaptiles: 0 };
+let bvStileToken = 0;
+
+function bvGeoVuoto() { return { type: 'FeatureCollection', features: [] }; }
+// dati dei layer vettoriali sopra la mappa (fermate bus, rotta): restano qui e rientrano in ogni nuovo stile
+const bvGeo = { fermate: bvGeoVuoto(), rotta: bvGeoVuoto() };
+
+function bvImpostaGeo(chiave, fc) {
+    bvGeo[chiave] = fc || bvGeoVuoto();
+    const src = map && map.getSource && map.getSource('bv-' + chiave);
+    if (src) src.setData(bvGeo[chiave]);
+}
+
+// ---- helper di zoom, spostamento e riquadro visibile (in "zoom Leaflet")
+function bvZoom() { return map.getZoom() + BV_ZOFF; }
+function bvZoomMax() { return map.getMaxZoom() + BV_ZOFF; }
+function bvZoomMin() { return map.getMinZoom() + BV_ZOFF; }
+
+// p: [lat, lon] oppure {lat, lng}; zoom (opzionale) in zoom Leaflet; bearing (opzionale) in gradi
+function bvVaiA(p, zoom, bearing) {
+    if (!map) return;
+    const o = { center: Array.isArray(p) ? [p[1], p[0]] : [p.lng !== undefined ? p.lng : p.lon, p.lat], duration: 250, essential: true };
+    if (typeof zoom === 'number') o.zoom = Math.min(bvZoomMax(), Math.max(bvZoomMin(), zoom)) - BV_ZOFF;
+    if (typeof bearing === 'number') o.bearing = bearing;
+    map.easeTo(o);
+}
+
+// Riquadro visibile allargato di "pad" (0,25 = 25% per lato), come getBounds().pad() di Leaflet
+function bvRiquadro(pad) {
+    const b = map.getBounds();
+    const w = b.getEast() - b.getWest(), h = b.getNorth() - b.getSouth();
+    const o = { s: b.getSouth() - h * pad, n: b.getNorth() + h * pad, w: b.getWest() - w * pad, e: b.getEast() + w * pad };
+    return {
+        contains(p) {
+            const lat = Array.isArray(p) ? p[0] : p.lat;
+            const lon = Array.isArray(p) ? p[1] : (p.lng !== undefined ? p.lng : p.lon);
+            return lat >= o.s && lat <= o.n && lon >= o.w && lon <= o.e;
+        }
+    };
+}
+
+// ---- stili: archivio PMTiles (Protomaps), OpenFreeMap, satellite
+function bvStileSfondo(scuro) {
+    return { version: 8, sources: {}, layers: [{ id: 'bv-sfondo', type: 'background', paint: { 'background-color': scuro ? '#0f1a26' : '#cfe3f0' } }] };
+}
+
+function bvStileSatellite() {
+    return {
+        version: 8,
+        sources: { 'bv-sat': { type: 'raster', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], tileSize: 256, maxzoom: 19 } },
+        layers: [{ id: 'bv-sat', type: 'raster', source: 'bv-sat' }]
+    };
+}
+
+function bvStilePmtiles(scuro) {
+    if (!(window.maplibregl && window.pmtiles && window.basemaps)) return null;
+    try {
+        const flavor = scuro ? 'dark' : 'light';
+        return {
+            version: 8,
+            glyphs: `${BV_PROTOMAPS_ASSETS}/fonts/{fontstack}/{range}.pbf`,
+            sprite: `${BV_PROTOMAPS_ASSETS}/sprites/v4/${flavor}`,
+            sources: { protomaps: { type: 'vector', url: 'pmtiles://' + BV_PMTILES_URL } },
+            layers: basemaps.layers('protomaps', basemaps.namedFlavor(flavor), { lang: 'it' })
+        };
+    } catch (e) { return null; }
+}
+
+async function bvStileOfm(scuro) {
+    const url = scuro ? BV_OFM_STILE_SCURO : BV_OFM_STILE_CHIARO;
+    if (!bvOfmStili[url]) {
+        const r = await fetch(url);
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        bvOfmStili[url] = await r.json();
+    }
+    return JSON.parse(JSON.stringify(bvOfmStili[url]));
+}
+
+// Stile completo: mappa base (o satellite) + nautico + layer vettoriali di BateoLive
+async function bvCostruisciStile() {
+    const scuro = bvTemaScuroAttivo;
+    let stile = null;
+    if (currentMapMode === 1) {
+        stile = bvStileSatellite();
+    } else {
+        const ordine = bvSorgenteBase === 'ofm' ? ['ofm', 'pmtiles'] : ['pmtiles', 'ofm'];
+        for (const s of ordine) {
+            if (stile) break;
+            if (bvFallback[s]) continue;
+            try { stile = s === 'pmtiles' ? bvStilePmtiles(scuro) : await bvStileOfm(scuro); } catch (e) { stile = null; }
+            if (stile) bvSorgenteBase = s;
+        }
+    }
+    if (!stile) stile = bvStileSfondo(scuro);   // niente rete e niente archivio: sfondo piatto, i mezzi si vedono comunque
+
+    stile.sources['bv-nautico'] = { type: 'raster', tiles: ['https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 18 };
+    stile.layers.push({ id: 'bv-nautico', type: 'raster', source: 'bv-nautico', layout: { visibility: opzMappa.nautico ? 'visible' : 'none' } });
+
+    /*BV_STILE_EXTRA*/
+    stile.sources['bv-fermate'] = { type: 'geojson', data: bvGeo.fermate };
+    stile.layers.push({
+        id: 'bv-fermate-bus', type: 'circle', source: 'bv-fermate',
+        paint: { 'circle-radius': 6, 'circle-color': '#ffffff', 'circle-stroke-width': 2.5, 'circle-stroke-color': '#E31E24' }
+    });
+    return stile;
+}
+
+function bvAggiornaNautico() {
+    try {
+        if (map && map.getLayer('bv-nautico')) map.setLayoutProperty('bv-nautico', 'visibility', opzMappa.nautico ? 'visible' : 'none');
+    } catch (e) { /* lo stile si sta ancora caricando: lo riapplica bvApplicaStile */ }
+}
+
+// Ricostruisce e applica lo stile (cambio tema, cambio base/satellite, fallback di sorgente)
+async function bvApplicaStile() {
+    if (!map) return;
+    const tok = ++bvStileToken;
+    const stile = await bvCostruisciStile();
+    if (!map || tok !== bvStileToken) return;   // nel frattempo è partita un'altra richiesta
+    map.setStyle(stile, { diff: false });
+    map.once('style.load', () => {
+        for (const k of Object.keys(bvGeo)) { const s = map.getSource('bv-' + k); if (s) s.setData(bvGeo[k]); }
+        bvAggiornaNautico();
+    });
+}
+
+// Se una sorgente della base non risponde per 3 tile di fila si passa all'altra (PMTiles <-> OpenFreeMap)
+function bvErroreMappa(e) {
+    if (!e || !navigator.onLine || currentMapMode !== 0) return;
+    const id = e.sourceId;
+    if (!(id in bvErroriSorgente)) return;
+    if (++bvErroriSorgente[id] < 3) return;
+    bvErroriSorgente[id] = 0;
+    if (id === 'protomaps' && bvSorgenteBase === 'pmtiles' && !bvFallback.pmtiles) {
+        bvFallback.pmtiles = true; bvSorgenteBase = 'ofm'; bvApplicaStile();
+    } else if (id === 'openmaptiles' && bvSorgenteBase === 'ofm' && !bvFallback.ofm) {
+        bvFallback.ofm = true; bvSorgenteBase = 'pmtiles'; bvApplicaStile();
+    }
+}
+function bvTileCaricata(e) {
+    if (e && e.dataType === 'source' && e.tile) { bvErroriSorgente.protomaps = 0; bvErroriSorgente.openmaptiles = 0; }
+}
+
+// ---- Marker e gruppi: stessa interfaccia usata finora (addTo, setLatLng, setIcon, bindPopup, on...), ma sopra MapLibre
+const BvGL = (() => {
+    const lngLat = (p) => Array.isArray(p) ? [p[1], p[0]] : [p.lng !== undefined ? p.lng : p.lon, p.lat];
+
+    function divIcon(o) {
+        return { html: o.html || '', className: o.className || '', iconSize: o.iconSize || [12, 12], iconAnchor: o.iconAnchor || null };
+    }
+
+    class Marker {
+        constructor(p, o = {}) {
+            this._o = o;
+            this._map = null;
+            this._group = null;
+            this._popup = null;
+            this._h = {};
+            this._html = null;
+            this._cls = [];
+            this._off = [0, 0];
+            this._h2 = 12;
+            this._trascinato = false;
+            this._el = document.createElement('div');
+            const el = this._el;
+            this.options = { get title() { return el.title; }, set title(v) { el.title = v; } };
+            if (o.interactive === false) this._el.style.pointerEvents = 'none';
+            else this._el.style.cursor = o.draggable ? 'grab' : 'pointer';
+            if (o.title) this._el.title = o.title;
+            if (o.zIndexOffset !== undefined) this._el.style.zIndex = String(1000 + o.zIndexOffset);
+            this._m = new maplibregl.Marker({
+                element: this._el,
+                anchor: 'center',
+                draggable: !!o.draggable,
+                // mapAligned: il marker ruota con la mappa (frecce GPS: la direzione è quella geografica)
+                rotationAlignment: o.mapAligned ? 'map' : 'viewport',
+                pitchAlignment: 'viewport'
+            }).setLngLat(lngLat(p));
+            this.setIcon(o.icon || divIcon({}));
+            if (o.draggable) {
+                this._m.on('dragstart', () => { this._trascinato = true; });
+                this._m.on('dragend', () => { setTimeout(() => { this._trascinato = false; }, 0); });
+            }
+        }
+        // attiva/disattiva il trascinamento a marker già creato (come marker.dragging di Leaflet)
+        get dragging() {
+            return {
+                enable: () => { this._m.setDraggable(true); if (this._el.style.pointerEvents !== 'none') this._el.style.cursor = 'grab'; },
+                disable: () => { this._m.setDraggable(false); if (this._el.style.pointerEvents !== 'none') this._el.style.cursor = 'pointer'; }
+            };
+        }
+        setIcon(icon) {
+            const [w, h] = icon.iconSize;
+            const a = icon.iconAnchor || [w / 2, h / 2];
+            const el = this._el;
+            if (this._html !== icon.html) { el.innerHTML = icon.html; this._html = icon.html; }
+            this._cls.forEach(c => el.classList.remove(c));
+            this._cls = String(icon.className || '').split(/\s+/).filter(Boolean);
+            this._cls.forEach(c => el.classList.add(c));
+            el.style.width = w + 'px';
+            el.style.height = h + 'px';
+            // il punto "iconAnchor" dell'icona sta sulla coordinata: il centro dell'elemento si sposta di conseguenza
+            this._off = [w / 2 - a[0], h / 2 - a[1]];
+            this._h2 = h / 2;
+            this._m.setOffset(this._off);
+            return this;
+        }
+        addTo(t) {
+            if (t && t._isGroup) t.addLayer(this); else this._attach(t);
+            return this;
+        }
+        _attach(mappa) {
+            if (this._map) return;
+            this._map = mappa;
+            this._m.addTo(mappa);
+        }
+        _detach() {
+            if (!this._map) return;
+            this._m.remove();
+            this._map = null;
+        }
+        remove() {
+            if (this._group) this._group._items.delete(this);
+            this._group = null;
+            this._detach();
+            return this;
+        }
+        setLatLng(p) { this._m.setLngLat(lngLat(p)); return this; }
+        getLatLng() { const p = this._m.getLngLat(); return { lat: p.lat, lng: p.lng }; }
+        on(ev, fn) {
+            let h;
+            if (ev === 'click') {
+                h = (e) => { if (this._trascinato) return; fn.call(this, e); };
+                this._el.addEventListener('click', h);
+            } else {
+                h = fn;
+                this._m.on(ev, h);
+            }
+            (this._h[ev] = this._h[ev] || []).push(h);
+            return this;
+        }
+        off(ev) {
+            (this._h[ev] || []).forEach(h => { if (ev === 'click') this._el.removeEventListener('click', h); else this._m.off(ev, h); });
+            this._h[ev] = [];
+            return this;
+        }
+        bindPopup(html) {
+            if (!this._popup) {
+                this._popup = new maplibregl.Popup({ offset: [this._off[0], this._off[1] - this._h2], closeButton: true, maxWidth: '260px' });
+                this._m.setPopup(this._popup);
+            }
+            this._popup.setHTML(html);
+            return this;
+        }
+        getPopup() {
+            const p = this._popup;
+            return p ? { setContent: (html) => { p.setHTML(html); } } : null;
+        }
+        unbindPopup() {
+            if (this._popup) { this._m.setPopup(null); this._popup.remove(); this._popup = null; }
+            return this;
+        }
+    }
+
+    function marker(p, o) { return new Marker(p, o); }
+
+    function layerGroup() {
+        const g = {
+            _isGroup: true,
+            _items: new Set(),
+            _map: null,
+            addTo(m) { g._map = m; g._items.forEach(i => i._attach(m)); return g; },
+            addLayer(i) { g._items.add(i); i._group = g; if (g._map) i._attach(g._map); return g; },
+            removeLayer(i) { g._items.delete(i); i._group = null; i._detach(); return g; },
+            clearLayers() { g._items.forEach(i => { i._group = null; i._detach(); }); g._items.clear(); return g; },
+            remove() { g._items.forEach(i => i._detach()); g._map = null; return g; },
+            getLayers() { return [...g._items]; }
+        };
+        return g;
+    }
+
+    return { divIcon, marker, layerGroup };
+})();
+
+// Spiderfier (marker sovrapposti che si aprono a ventaglio): su MapLibre non esiste, da rifare.
+// I punti di aggancio (addMarker/removeMarker) restano nel codice e per ora non fanno nulla.
+const bvSpiderfierVuoto = { addMarker() {}, removeMarker() {} };
+
 async function loadMapDependencies() {
     if (mapDepsLoaded) return;
-    if (!document.getElementById('leaflet-css')) {
+    if (!document.getElementById('maplibre-css')) {
         const css = document.createElement('link');
-        css.id = 'leaflet-css';
+        css.id = 'maplibre-css';
         css.rel = 'stylesheet';
-        css.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+        css.href = 'https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css';
         document.head.appendChild(css);
     }
-    await loadScript('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js');
-    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/OverlappingMarkerSpiderfier-Leaflet/0.2.6/oms.min.js');
-    // mappa vettoriale offline: se la libreria non si carica si ricade su OSM (baseOSM)
-    try { await loadScript('https://unpkg.com/protomaps-leaflet@5.1.0/dist/protomaps-leaflet.js'); } catch (e) { /* fallback OSM */ }
+    await loadScript('https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js');
+    // archivio PMTiles sul backend: se le librerie non si caricano si usa OpenFreeMap
+    try {
+        await loadScript('https://unpkg.com/pmtiles@4.5.0/dist/pmtiles.js');
+        await loadScript('https://unpkg.com/@protomaps/basemaps@5.7.2/dist/basemaps.js');
+        if (!window.bvPmtilesProtocollo) {
+            window.bvPmtilesProtocollo = new pmtiles.Protocol();
+            maplibregl.addProtocol('pmtiles', window.bvPmtilesProtocollo.tile);
+        }
+    } catch (e) { /* fallback OpenFreeMap */ }
     mapDepsLoaded = true;
 }
 
@@ -311,25 +619,25 @@ export function initUIBateoLive() {
         #modal-bateolive-main button:focus-visible { outline: 2px solid var(--bv-primary); outline-offset: 2px; }
 
         #bv-map-wrapper { flex-grow: 1; position: relative; overflow: hidden; background: var(--bv-sea); z-index: 1; }
-        #bv-map { width: 200%; height: 200%; position: absolute; top: -50%; left: -50%; z-index: 1; transition: transform 0.2s linear; background: var(--bv-sea); font-family: inherit; }
+        #bv-map { width: 100%; height: 100%; position: absolute; top: 0; left: 0; z-index: 1; background: var(--bv-sea); font-family: inherit; }
 
-        /* Mappa base in tema scuro: tile OSM invertite (il satellitare resta com'è) */
-        .bv-tiles-osm { transition: filter 0.4s ease; }
-        #modal-bateolive-main.bv-dark .bv-tiles-osm { filter: invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.9) saturate(0.75); }
-
-        /* Popup Leaflet (altri utenti) */
-        #modal-bateolive-main .leaflet-popup-content-wrapper, #modal-bateolive-main .leaflet-popup-tip { background: var(--bv-surface); color: var(--bv-text); box-shadow: var(--bv-shadow); }
-        #modal-bateolive-main .leaflet-popup-content { margin: 10px 14px; font-size: 13px; line-height: 1.4; }
-        #modal-bateolive-main .leaflet-container a.leaflet-popup-close-button { color: var(--bv-muted); }
+        /* Popup MapLibre (altri utenti) */
+        #modal-bateolive-main .maplibregl-popup { z-index: 5000; }
+        #modal-bateolive-main .maplibregl-popup-content { background: var(--bv-surface); color: var(--bv-text); box-shadow: var(--bv-shadow); padding: 10px 14px; font-size: 13px; line-height: 1.4; border-radius: 12px; }
+        #modal-bateolive-main .maplibregl-popup-anchor-bottom .maplibregl-popup-tip, #modal-bateolive-main .maplibregl-popup-anchor-bottom-left .maplibregl-popup-tip, #modal-bateolive-main .maplibregl-popup-anchor-bottom-right .maplibregl-popup-tip { border-top-color: var(--bv-surface); }
+        #modal-bateolive-main .maplibregl-popup-anchor-top .maplibregl-popup-tip, #modal-bateolive-main .maplibregl-popup-anchor-top-left .maplibregl-popup-tip, #modal-bateolive-main .maplibregl-popup-anchor-top-right .maplibregl-popup-tip { border-bottom-color: var(--bv-surface); }
+        #modal-bateolive-main .maplibregl-popup-anchor-left .maplibregl-popup-tip { border-right-color: var(--bv-surface); }
+        #modal-bateolive-main .maplibregl-popup-anchor-right .maplibregl-popup-tip { border-left-color: var(--bv-surface); }
+        #modal-bateolive-main .maplibregl-popup-close-button { color: var(--bv-muted); }
 
         /* Marker */
         .bv-boat-icon { border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 11px; box-shadow: 0 2px 8px rgba(0,0,0,0.45); cursor: pointer; transform: rotate(var(--marker-rotation, 0deg)); transition: transform 0.2s linear, scale 0.2s ease; }
         .bv-boat-icon:hover { scale: 1.15; }
         /* Mezzi live: goccia (battelli) e pillola (bus). La forma ruota verso la direzione di marcia (--h), il numero di linea resta dritto.
-           Con la mappa ruotata (--marker-rotation) il marker si contro-ruota e la forma compensa, cosi' la direzione resta quella vera. */
+           Con la mappa ruotata (bearing di MapLibre) i marker restano dritti e la forma compensa con --bv-bearing, cosi' la direzione resta quella vera. */
         .bv-veh { position: relative; display: flex; align-items: center; justify-content: center; cursor: pointer; transform: rotate(var(--marker-rotation, 0deg)); transition: scale 0.2s ease; }
         .bv-veh:hover { scale: 1.15; }
-        .bv-veh-shape { position: absolute; inset: 0; transform: rotate(calc(var(--h, 0deg) - var(--marker-rotation, 0deg))); transition: transform 0.3s linear; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45)); }
+        .bv-veh-shape { position: absolute; inset: 0; transform: rotate(calc(var(--h, 0deg) - var(--bv-bearing, 0deg))); transition: transform 0.3s linear; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45)); }
         .bv-veh-shape svg { display: block; width: 100%; height: 100%; overflow: visible; }
         .bv-veh-sim .bv-veh-shape { filter: drop-shadow(0 0 3px rgba(47, 129, 247, 0.7)) drop-shadow(0 2px 4px rgba(0,0,0,0.45)); }
         .bv-veh-txt { position: relative; font-weight: 700; font-size: 11px; line-height: 1; pointer-events: none; }
@@ -666,7 +974,7 @@ export function initUIBateoLive() {
             #bv-drawer, #bv-drawer.open { transition: none; }
             .bv-st.corrente .bv-st-node { animation: none; }
             .bv-dep-live-dot { animation: none; }
-            .bv-fab-container .bv-fab, .bv-fab-container.chiuso .bv-fab, .bv-fab-menu i, .bv-tiles-osm { transition: none; }
+            .bv-fab-container .bv-fab, .bv-fab-container.chiuso .bv-fab, .bv-fab-menu i { transition: none; }
             .bv-fab-tema i.swap { animation: none; }
         }
     </style>
@@ -981,16 +1289,7 @@ function bvAggiornaTema(anima) {
     bvAggiornaIconaTema(scuro, anima === true);
     if (bvTemaScuroAttivo !== scuro) {
         bvTemaScuroAttivo = scuro;
-        if (map && baseOffline && currentMapMode === 0) {
-            map.removeLayer(baseOffline);
-            baseOffline = creaLayerOffline(scuro);
-            if (baseOffline) {
-                baseOffline.addTo(map);
-                if (opzMappa.nautico && map.hasLayer(nauticLayer)) nauticLayer.bringToFront();
-            } else {
-                map.addLayer(baseOSM);
-            }
-        }
+        if (map && currentMapMode === 0) bvApplicaStile();   // stesso stile, variante chiara/scura
     }
     // barra di stato del telefono in tinta con la mappa
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -1016,19 +1315,6 @@ function avviaOsservatoreTema() {
     } catch (e) { /* il tema non deve mai rompere la mappa */ }
 }
 
-function creaLayerOffline(scuro) {
-    if (!window.protomapsL) return null;
-    try {
-        return protomapsL.leafletLayer({
-            url: `${API_URL}/tiles/actv_venezia.pmtiles`,
-            flavor: scuro ? 'dark' : 'light',
-            lang: 'it',
-            maxDataZoom: 15,
-            maxZoom: 19
-        });
-    } catch (e) { return null; }
-}
-
 export async function avviaMotoreBateoLive() {
     tracciaApertura('/bateolive_standalone', 'BateoLive Standalone');
     caricaIdentitaLocale();
@@ -1040,71 +1326,48 @@ export async function avviaMotoreBateoLive() {
     await loadMapDependencies();
 
     if (!map) {
-        // OSM France: stesso stile di OSM ma senza i quadrati sbagliati in laguna.
-        // updateWhenIdle:false carica le tile anche mentre scorri (su mobile di default aspetta che ti fermi),
-        // keepBuffer più alto tiene in memoria più tile attorno alla vista
-        baseOSM = L.tileLayer('https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png', {
-            maxZoom: 19, subdomains: 'abc', className: 'bv-tiles-osm',
-            updateWhenIdle: false, updateInterval: 100, keepBuffer: 4
-        });
-
-        // Fallback: se OSM France viene bloccato o smette di rispondere, la mappa passa
-        // alle tile OSM standard (quelle usate finora) senza intervento dell'utente.
-        const OSM_URL_FALLBACK = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-        let osmInFallback = false, osmErroriDiFila = 0;
-        baseOSM.on('tileload', () => { osmErroriDiFila = 0; });
-        baseOSM.on('tileerror', (e) => {
-            if (!navigator.onLine) return;                       // offline: inutile cambiare sorgente
-            const t = e.tile, c = e.coords;
-            // la tile fallita viene subito richiesta al fallback (una sola volta)
-            if (!t._bvFallback && !/tile\.openstreetmap\.org/.test(t.src)) {
-                t._bvFallback = true;
-                t.src = OSM_URL_FALLBACK.replace('{z}', c.z).replace('{x}', c.x).replace('{y}', c.y);
-            }
-            // dopo 4 errori consecutivi tutte le tile nuove vanno direttamente al fallback
-            if (!osmInFallback && ++osmErroriDiFila >= 4) {
-                osmInFallback = true;
-                baseOSM.setUrl(OSM_URL_FALLBACK, true);
-            }
-        });
-        baseSat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 });
-        nauticLayer = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', { maxZoom: 18 });
-
         const rootEl = document.getElementById('modal-bateolive-main');
         bvTemaScuroAttivo = rootEl ? rootEl.classList.contains('bv-dark') : false;
 
-        baseOffline = creaLayerOffline(bvTemaScuroAttivo);
-        const layerBaseIniziale = baseOffline || baseOSM;
+        const stileIniziale = await bvCostruisciStile();
+        map = new maplibregl.Map({
+            container: 'bv-map',
+            style: stileIniziale,
+            center: [12.3326, 45.4371],
+            zoom: 13 - BV_ZOFF,
+            minZoom: 0,
+            maxZoom: 19 - BV_ZOFF,
+            attributionControl: false,
+            dragRotate: false,          // la mappa ruota solo con il GPS (courseUp), mai con le dita
+            pitchWithRotate: false,
+            touchPitch: false,
+            maxPitch: 0,
+            bearingSnap: 0,
+            renderWorldCopies: false
+        });
+        map.touchZoomRotate.disableRotation();
+        map.on('rotate', () => {
+            const m = document.getElementById('bv-map');
+            if (m) m.style.setProperty('--bv-bearing', map.getBearing() + 'deg');
+        });
+        map.on('error', bvErroreMappa);
+        map.on('data', bvTileCaricata);
 
-        map = L.map('bv-map', { 
-            attributionControl: false, 
-            zoomControl: false,
-            zoomSnap: 0.25,
-            zoomDelta: 0.5,
-            layers: opzMappa.nautico ? [layerBaseIniziale, nauticLayer] : [layerBaseIniziale]
-        }).setView([45.4371, 12.3326], 13);
-
-        // se l'archivio PMTiles non risponde sul backend, si torna a OSM
-        if (baseOffline) {
-            fetch(`${API_URL}/tiles/actv_venezia.pmtiles`, { method: 'HEAD' })
+        // se l'archivio PMTiles non risponde sul backend, si passa a OpenFreeMap
+        if (bvSorgenteBase === 'pmtiles') {
+            fetch(BV_PMTILES_URL, { method: 'HEAD' })
                 .then(r => { if (!r.ok) throw new Error(); })
                 .catch(() => {
-                    if (map && baseOffline && map.hasLayer(baseOffline)) map.removeLayer(baseOffline);
-                    baseOffline = null;
-                    if (currentMapMode === 0) {
-                        map.addLayer(baseOSM);
-                        if (opzMappa.nautico && map.hasLayer(nauticLayer)) nauticLayer.bringToFront();
-                    }
+                    if (!map || currentMapMode !== 0 || bvSorgenteBase !== 'pmtiles') return;
+                    bvFallback.pmtiles = true;
+                    bvSorgenteBase = 'ofm';
+                    bvApplicaStile();
                 });
         }
-        map.on('zoomend zoomlevelschange', aggiornaBvZoomBtn);
+        map.on('zoomend', aggiornaBvZoomBtn);
         aggiornaBvZoomBtn();
 
-        oms = new OverlappingMarkerSpiderfier(map, {
-            keepSpiderfied: true,
-            legWeight: 2,
-            nearbyDistance: 35
-        });
+        oms = bvSpiderfierVuoto;   // spiderfier da rifare per MapLibre
 
         map.on('dragstart', () => {
             if (followUser && !courseUp) {
@@ -1113,6 +1376,7 @@ export async function avviaMotoreBateoLive() {
         });
 
         loadStops();
+        bvCollegaFermateBus();
         map.on('moveend', pianificaFermateBus);
         pianificaFermateBus();
         map.on('moveend', pianificaOverlayMappa);   // nomi canali e segnali: zoom alto, solo riquadro visibile
@@ -1124,7 +1388,7 @@ export async function avviaMotoreBateoLive() {
             sincronizzaPosizioneAltriUtenti();
         }, 1500);
     } else {
-        setTimeout(() => map.invalidateSize(), 100);
+        setTimeout(() => map.resize(), 100);
         caricaWebcam();
         if (!fetchInterval) {
             fetchInterval = setInterval(() => {
@@ -1189,7 +1453,7 @@ function bvZoomPerMetriAvanti(metri, lat) {
     const mpp = metri / (h / 2);   // metri per pixel necessari
     const z = Math.log2(156543.03392 * Math.cos(lat * Math.PI / 180) / mpp);
     if (!isFinite(z)) return null;
-    return Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), Math.floor(z * 4) / 4));   // passo 0,25 come zoomSnap, per difetto: si vede almeno quella distanza
+    return Math.min(bvZoomMax(), Math.max(bvZoomMin(), Math.floor(z * 4) / 4));   // passo 0,25 come zoomSnap, per difetto: si vede almeno quella distanza
 }
 
 function apriStileMappaModal() {
@@ -1218,17 +1482,7 @@ function sincronizzaFinestraStile() {
 function impostaStileMappa(modo) {
     if (!map) return;
     currentMapMode = modo === 1 ? 1 : 0;
-    if (baseOffline) {
-        if (map.hasLayer(baseOffline)) map.removeLayer(baseOffline);
-        baseOffline = creaLayerOffline(bvTemaScuroAttivo) || null;   // flavor sempre allineato al tema
-    }
-    if (map.hasLayer(baseOSM)) map.removeLayer(baseOSM);
-    if (map.hasLayer(baseSat)) map.removeLayer(baseSat);
-    map.addLayer(currentMapMode === 0 ? (baseOffline || baseOSM) : baseSat);
-    if (opzMappa.nautico) {
-        if (!map.hasLayer(nauticLayer)) map.addLayer(nauticLayer);
-        nauticLayer.bringToFront();
-    }
+    bvApplicaStile();
     const root = document.getElementById('modal-bateolive-main');
     if (root) root.classList.toggle('bv-tiles-sat-attivo', currentMapMode === 1);
     sincronizzaFinestraStile();
@@ -1245,12 +1499,7 @@ function cambiaOpzioneMappa(chiave, valore) {
 // Applica alla mappa le opzioni scelte (all'apertura e a ogni cambio)
 function applicaOpzioniMappa() {
     if (!map) return;
-    if (opzMappa.nautico) {
-        if (!map.hasLayer(nauticLayer)) map.addLayer(nauticLayer);
-        nauticLayer.bringToFront();
-    } else if (map.hasLayer(nauticLayer)) {
-        map.removeLayer(nauticLayer);
-    }
+    bvAggiornaNautico();
     if (!opzMappa.cam && activeSelection && activeSelection.type === 'webcam') closeBateoLiveDrawer();
     disegnaWebcam();
     aggiornaNomiCanali();
@@ -1351,15 +1600,15 @@ function toggleBvMenu(forza = null) {
 const ZOOM_PASSO = 0.5;
 function zoomBvMappa(verso) {
     if (!map) return;
-    const z = map.getZoom() + verso * ZOOM_PASSO;
-    map.setZoom(Math.min(map.getMaxZoom(), Math.max(map.getMinZoom(), z)));
+    const z = bvZoom() + verso * ZOOM_PASSO;
+    map.easeTo({ zoom: Math.min(bvZoomMax(), Math.max(bvZoomMin(), z)) - BV_ZOFF, duration: 200, essential: true });
 }
 
 function aggiornaBvZoomBtn() {
     if (!map) return;
     const zin = document.getElementById('bv-zoom-in'), zout = document.getElementById('bv-zoom-out');
-    if (zin) zin.classList.toggle('disabled', map.getZoom() >= map.getMaxZoom() - 0.01);
-    if (zout) zout.classList.toggle('disabled', map.getZoom() <= map.getMinZoom() + 0.01);
+    if (zin) zin.classList.toggle('disabled', bvZoom() >= bvZoomMax() - 0.01);
+    if (zout) zout.classList.toggle('disabled', bvZoom() <= bvZoomMin() + 0.01);
 }
 
 function toggleBvCenterMap(forceState = null) {
@@ -1367,7 +1616,7 @@ function toggleBvCenterMap(forceState = null) {
     document.getElementById('bv-fab-center').classList.toggle('active', followUser);
     
     if (followUser && userMarker && map) {
-        map.setView(userMarker.getLatLng());
+        bvVaiA(userMarker.getLatLng());
     }
     
     if (!followUser && courseUp) {
@@ -1380,22 +1629,18 @@ function toggleBvMapRotation(forceState = null) {
     const fabRot = document.getElementById('bv-fab-rotate');
     fabRot.classList.toggle('active', courseUp);
     
-    const mapEl = document.getElementById('bv-map');
-
     if (courseUp) {
-        if (map) map.dragging.disable();
+        if (map) map.dragPan.disable();
         if (!followUser) toggleBvCenterMap(true);
         
         let h = lastValidHeading || 0;
         let normalizedHeading = h % 360;
         if (normalizedHeading < 0) normalizedHeading += 360;
         
-        mapEl.style.transform = `rotate(-${normalizedHeading}deg)`;
-        mapEl.style.setProperty('--marker-rotation', `${normalizedHeading}deg`);
+        if (map) map.rotateTo(normalizedHeading, { duration: 250, essential: true });
     } else {
-        if (map) map.dragging.enable();
-        mapEl.style.transform = `rotate(0deg)`;
-        mapEl.style.setProperty('--marker-rotation', `0deg`);
+        if (map) map.dragPan.enable();
+        if (map) map.rotateTo(0, { duration: 250, essential: true });
     }
 }
 
@@ -1422,7 +1667,7 @@ function toggleBvGPS() {
         azzeraLimiteVelocita();
         if (watchId) navigator.geolocation.clearWatch(watchId);
         if (userMarker) {
-            map.removeLayer(userMarker);
+            userMarker.remove();
             userMarker = null;
         }
     } else {
@@ -1479,11 +1724,11 @@ function elaboraBvPosizioneGPS(position) {
         </svg>
     </div>`;
     
-    const userIcon = L.divIcon({ html: svgArrow, className: '', iconSize: [32,32], iconAnchor: [16,16] });
+    const userIcon = BvGBvGL.divIcon({ html: svgArrow, className: '', iconSize: [32,32], iconAnchor: [16,16] });
 
     if (!userMarker) {
-        userMarker = L.marker([coords.latitude, coords.longitude], {
-            icon: userIcon, zIndexOffset: 2000
+        userMarker = BvGBvGL.marker([coords.latitude, coords.longitude], {
+            icon: userIcon, zIndexOffset: 2000, mapAligned: true
         });
         if (!rewind.attivo) userMarker.addTo(map);
     } else {
@@ -1491,20 +1736,15 @@ function elaboraBvPosizioneGPS(position) {
         userMarker.setIcon(userIcon);
     }
     
+    let normalizedHeading = validHeading % 360;
+    if (normalizedHeading < 0) normalizedHeading += 360;
+
     if (followUser) {
         const zGps = bvZoomGpsDaFare ? bvZoomPerMetriAvanti(BV_GPS_METRI_AVANTI, coords.latitude) : null;
         bvZoomGpsDaFare = false;
-        if (zGps !== null) map.setView([coords.latitude, coords.longitude], zGps);
-        else map.setView([coords.latitude, coords.longitude]);
-    }
-
-    let normalizedHeading = validHeading % 360;
-    if (normalizedHeading < 0) normalizedHeading += 360;
-    
-    if (courseUp) {
-        const mapEl = document.getElementById('bv-map');
-        mapEl.style.transform = `rotate(-${normalizedHeading}deg)`;
-        mapEl.style.setProperty('--marker-rotation', `${normalizedHeading}deg`);
+        bvVaiA([coords.latitude, coords.longitude], zGps !== null ? zGps : undefined, courseUp ? normalizedHeading : undefined);
+    } else if (courseUp) {
+        map.rotateTo(normalizedHeading, { duration: 250, essential: true });
     }
 
     const tape = document.getElementById('bv-compass-tape');
@@ -1673,7 +1913,7 @@ async function sincronizzaPosizioneAltriUtenti() {
                 </div>`;
             }
 
-            const icon = L.divIcon({ html: iconHtml, className: '', iconSize: iconSize, iconAnchor: iconAnchor });
+            const icon = BvGBvGL.divIcon({ html: iconHtml, className: '', iconSize: iconSize, iconAnchor: iconAnchor });
 
             let popupContent = `<div style="text-align:center;">Velocità: ${parseFloat(u.speed || 0).toFixed(1)} km/h</div>`;
             if (u.nome) {
@@ -1691,7 +1931,7 @@ async function sincronizzaPosizioneAltriUtenti() {
                 else if (m.getPopup()) m.getPopup().setContent(popupContent);
                 else m.bindPopup(popupContent);
             } else {
-                const marker = L.marker([u.lat, u.lon], { icon: icon }).addTo(map);
+                const marker = BvGBvGL.marker([u.lat, u.lon], { icon: icon, mapAligned: true }).addTo(map);
                 if (!conCorsa) marker.bindPopup(popupContent);
                 marker.on('click', () => {
                     const cu = ultimiUtenti[uid];
@@ -1704,7 +1944,7 @@ async function sincronizzaPosizioneAltriUtenti() {
 
         Object.keys(otherUsersMarkers).forEach(uid => {
             if (!activeIds.includes(uid)) {
-                map.removeLayer(otherUsersMarkers[uid]);
+                otherUsersMarkers[uid].remove();
                 delete otherUsersMarkers[uid];
                 delete ultimiUtenti[uid];
                 if (activeSelection && activeSelection.type === 'user' && activeSelection.id === uid) closeBateoLiveDrawer();
@@ -1718,21 +1958,20 @@ async function sincronizzaPosizioneAltriUtenti() {
 
 function lockBateoLiveMap() {
     if (!map) return;
-    map.dragging.disable();
-    map.scrollWheelZoom.disable();
+    map.dragPan.disable();
+    map.scrollZoom.disable();
     map.doubleClickZoom.disable();
-    map.touchZoom.disable();
-    if (map.tap) map.tap.disable();
+    map.touchZoomRotate.disable();
 }
 
 function unlockBateoLiveMap() {
     if (!map) return;
-    map.dragging.enable();
-    map.scrollWheelZoom.enable();
+    map.dragPan.enable();
+    map.scrollZoom.enable();
     map.doubleClickZoom.enable();
-    map.touchZoom.enable();
-    if (map.tap) map.tap.enable();
-    if (courseUp) map.dragging.disable();   // con la mappa ruotata col GPS il trascinamento resta bloccato
+    map.touchZoomRotate.enable();
+    map.touchZoomRotate.disableRotation();
+    if (courseUp) map.dragPan.disable();   // con la mappa ruotata col GPS il trascinamento resta bloccato
 }
 
 function chiudiBateoLive() {
@@ -1752,9 +1991,7 @@ function chiudiBateoLive() {
     
     courseUp = false;
     followUser = false;
-    const mapEl = document.getElementById('bv-map');
-    mapEl.style.transform = `rotate(0deg)`;
-    mapEl.style.setProperty('--marker-rotation', `0deg`);
+    if (map) { map.jumpTo({ bearing: 0 }); map.dragPan.enable(); }
 
     if (fetchInterval) {
         clearInterval(fetchInterval);
@@ -1942,7 +2179,7 @@ function applicaBateoLiveFilter() {
 
     Object.keys(boatMarkers).forEach(id => {
         oms.removeMarker(boatMarkers[id]);
-        map.removeLayer(boatMarkers[id]);
+        boatMarkers[id].remove();
         delete boatMarkers[id];
     });
     fetchAndUpdateBoats();
@@ -1953,13 +2190,13 @@ function selezionaBateoLiveSuggestion(type, id) {
     if (type === 'stop') {
         const stop = globalStops.find(s => s.id === id);
         if (stop) {
-            map.setView([stop.lat, stop.lon], 16);
+            bvVaiA([stop.lat, stop.lon], 16);
             renderStopDrawer(stop);
         }
     } else if (type === 'boat') {
         const boat = globalBoats.find(b => b.id === id);
         if (boat) {
-            map.setView([boat.lat, boat.lon], 16);
+            bvVaiA([boat.lat, boat.lon], 16);
             renderBoatDrawer(boat);
         }
     }
@@ -2011,14 +2248,14 @@ function locateBateoLiveBoat(staticTripId, liveBoatId) {
     }
 
     if (boat) {
-        map.setView([boat.lat, boat.lon], 16);
+        bvVaiA([boat.lat, boat.lon], 16);
         renderBoatDrawer(boat);
         return;
     }
 
     // Corsa non rilevata dal GPS: si apre il percorso con tutte le fermate e gli orari programmati
     const sim = globalBoats.find(b => b.simulated && b.tripId === staticTripId);
-    if (sim) map.setView([sim.lat, sim.lon], 16);
+    if (sim) bvVaiA([sim.lat, sim.lon], 16);
     renderBoatDrawer(sim || bvUnitaDaOrario(staticTripId));
 }
 
@@ -2206,26 +2443,34 @@ async function renderStopDrawer(stop) {
     } catch (e) { console.error(e); }
 }
 
-// ---- Fermate bus: mostrate solo con zoom alto e solo quelle nel riquadro visibile (sono oltre 2.200: tutte insieme appesantirebbero la mappa)
+// ---- Fermate bus: mostrate solo con zoom alto (sono oltre 2.200); disegnate da un layer vettoriale, senza un elemento DOM per fermata
 const BV_ZOOM_FERMATE_BUS = 15;
-const BV_MAX_FERMATE_BUS = 800;
 let fermateBusTutte = null;          // elenco completo, scaricato una volta sola al primo zoom utile
 let fermateBusInCaricamento = false;
-let fermateBusLayer = null;
-let fermateBusRenderer = null;
-const fermateBusDisegnate = new Map();   // id -> marker
 let fermateBusTimer = null;
+let fermateBusMostrate = false;
 
 function pianificaFermateBus() {
     clearTimeout(fermateBusTimer);
     fermateBusTimer = setTimeout(aggiornaFermateBus, 150);
 }
 
+function bvFermateBusGeoJson() {
+    return {
+        type: 'FeatureCollection',
+        features: (fermateBusTutte || []).map(stop => ({
+            type: 'Feature',
+            properties: { id: String(stop.id) },
+            geometry: { type: 'Point', coordinates: [stop.lon, stop.lat] }
+        }))
+    };
+}
+
 async function aggiornaFermateBus() {
     if (!map) return;
-    const visibili = map.getZoom() >= BV_ZOOM_FERMATE_BUS && !filtroMezzi.bus.off;
+    const visibili = bvZoom() >= BV_ZOOM_FERMATE_BUS && !filtroMezzi.bus.off;
     if (!visibili) {
-        if (fermateBusLayer) { fermateBusLayer.clearLayers(); fermateBusDisegnate.clear(); }
+        if (fermateBusMostrate) { bvImpostaGeo('fermate', null); fermateBusMostrate = false; }
         return;
     }
     if (!fermateBusTutte) {
@@ -2240,25 +2485,18 @@ async function aggiornaFermateBus() {
             return;
         } finally { fermateBusInCaricamento = false; }
     }
-    if (!fermateBusLayer) {
-        fermateBusRenderer = L.canvas({ padding: 0.5 });   // disegnate su canvas, senza un elemento DOM per fermata
-        fermateBusLayer = L.layerGroup().addTo(map);
-    }
-    const area = map.getBounds().pad(0.25);
-    const tieni = map.getBounds().pad(0.6);
-    // fuori dal riquadro (con margine): si tolgono
-    for (const [id, m] of fermateBusDisegnate) {
-        if (!tieni.contains(m.getLatLng())) { fermateBusLayer.removeLayer(m); fermateBusDisegnate.delete(id); }
-    }
-    // dentro il riquadro: si aggiungono
-    for (const stop of fermateBusTutte) {
-        if (fermateBusDisegnate.size >= BV_MAX_FERMATE_BUS) break;
-        if (fermateBusDisegnate.has(stop.id) || !area.contains([stop.lat, stop.lon])) continue;
-        const m = L.circleMarker([stop.lat, stop.lon], { renderer: fermateBusRenderer, radius: 6, weight: 2.5, color: '#E31E24', fillColor: '#ffffff', fillOpacity: 1 });
-        m.on('click', () => renderStopDrawer(stop));
-        m.addTo(fermateBusLayer);
-        fermateBusDisegnate.set(stop.id, m);
-    }
+    if (!fermateBusMostrate) { bvImpostaGeo('fermate', bvFermateBusGeoJson()); fermateBusMostrate = true; }
+}
+
+// tocco su una fermata bus: apre la sua scheda (il layer sta nello stile, il gestore resta valido a ogni cambio di stile)
+function bvCollegaFermateBus() {
+    map.on('click', 'bv-fermate-bus', (e) => {
+        const f = e.features && e.features[0];
+        const stop = f && (fermateBusTutte || []).find(x => String(x.id) === f.properties.id);
+        if (stop) renderStopDrawer(stop);
+    });
+    map.on('mouseenter', 'bv-fermate-bus', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'bv-fermate-bus', () => { map.getCanvas().style.cursor = ''; });
 }
 
 async function loadStops() {
@@ -2268,10 +2506,10 @@ async function loadStops() {
         globalStops = (await res.json()).filter(stop => !Array.isArray(stop.modi) || stop.modi.includes('nav')); // le fermate bus hanno un loro strato (zoom alto)
         showBateoLiveError(false);
         
-        const stopIcon = L.divIcon({ html: '<div class="bv-stop-icon-inner"></div>', className: 'bv-stop-icon-wrap', iconSize: [14, 14], iconAnchor: [7, 7] });
+        const stopIcon = BvGL.divIcon({ html: '<div class="bv-stop-icon-inner"></div>', className: 'bv-stop-icon-wrap', iconSize: [14, 14], iconAnchor: [7, 7] });
 
         globalStops.forEach(stop => {
-            const marker = L.marker([stop.lat, stop.lon], { icon: stopIcon }).addTo(map);
+            const marker = BvGL.marker([stop.lat, stop.lon], { icon: stopIcon }).addTo(map);
             marker.on('click', () => renderStopDrawer(stop));
             oms.addMarker(marker);
         });
@@ -2357,7 +2595,7 @@ function iconaMezzo(boat) {
         + `<span class="bv-veh-txt"${piccolo}>${linea}</span>`
         + (boat.simulated ? '<span class="bv-sim-badge">S</span>' : '')
         + `</div>`;
-    return L.divIcon({ html, className: '', iconSize: [40, 40], iconAnchor: [20, 20] });
+    return BvGL.divIcon({ html, className: '', iconSize: [40, 40], iconAnchor: [20, 20] });
 }
 
 // Crea/aggiorna/rimuove il marker di una singola unità ACTV, nascondendola se un altro
@@ -2368,7 +2606,7 @@ function renderOrHideBoatMarker(boat) {
     if (!mezzoVisibileFiltro(boat)) {
         if (boatMarkers[boat.id]) {
             oms.removeMarker(boatMarkers[boat.id]);
-            map.removeLayer(boatMarkers[boat.id]);
+            boatMarkers[boat.id].remove();
             delete boatMarkers[boat.id];
         }
         return;
@@ -2378,7 +2616,7 @@ function renderOrHideBoatMarker(boat) {
     if (normalizedLabel && hiddenActvUnitNames.has(normalizedLabel)) {
         if (boatMarkers[boat.id]) {
             oms.removeMarker(boatMarkers[boat.id]);
-            map.removeLayer(boatMarkers[boat.id]);
+            boatMarkers[boat.id].remove();
             delete boatMarkers[boat.id];
         }
         return;
@@ -2391,7 +2629,7 @@ function renderOrHideBoatMarker(boat) {
         boatMarkers[boat.id].setIcon(customBoatIcon);
         boatMarkers[boat.id].off('click').on('click', () => renderBoatDrawer(boat));
     } else {
-        const marker = L.marker([boat.lat, boat.lon], { icon: customBoatIcon, zIndexOffset: boat.simulated ? 500 : 1000 }).addTo(map);
+        const marker = BvGL.marker([boat.lat, boat.lon], { icon: customBoatIcon, zIndexOffset: boat.simulated ? 500 : 1000 }).addTo(map);
         marker.on('click', () => renderBoatDrawer(boat));
         oms.addMarker(marker);
         boatMarkers[boat.id] = marker;
@@ -2429,7 +2667,7 @@ function toggleBvSimulate() {
         Object.keys(boatMarkers).forEach(id => {
             if (!id.startsWith('sim-')) return;
             oms.removeMarker(boatMarkers[id]);
-            map.removeLayer(boatMarkers[id]);
+            boatMarkers[id].remove();
             delete boatMarkers[id];
         });
     }
@@ -2444,7 +2682,7 @@ function toggleBvSimulate() {
 const escWc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function iconaWebcam() {
-    return L.divIcon({ html: '<div class="bv-cam-icon"><i class="fa-solid fa-video"></i></div>', className: '', iconSize: [21, 21], iconAnchor: [10.5, 10.5] });
+    return BvGL.divIcon({ html: '<div class="bv-cam-icon"><i class="fa-solid fa-video"></i></div>', className: '', iconSize: [21, 21], iconAnchor: [10.5, 10.5] });
 }
 
 function urlEmbedWebcam(w) {
@@ -2468,13 +2706,13 @@ function disegnaWebcam() {
     const ids = new Set(elenco.map(w => w.id));
     Object.keys(webcamMarkers).forEach(id => {
         if (ids.has(id)) return;
-        map.removeLayer(webcamMarkers[id]);
+        webcamMarkers[id].remove();
         delete webcamMarkers[id];
     });
     elenco.forEach(w => {
         const m = webcamMarkers[w.id];
         if (m) { m.setLatLng([w.lat, w.lon]); return; }
-        const nuovo = L.marker([w.lat, w.lon], { icon: iconaWebcam(), zIndexOffset: 300, title: w.nome, keyboard: false }).addTo(map);
+        const nuovo = BvGL.marker([w.lat, w.lon], { icon: iconaWebcam(), zIndexOffset: 300, title: w.nome, keyboard: false }).addTo(map);
         nuovo.on('click', () => {
             const c = webcams.find(x => x.id === w.id);
             if (c) apriPlayerWebcam(c);
@@ -2568,7 +2806,7 @@ function costruisciNomiCanali(dati) {
 
 async function aggiornaNomiCanali() {
     if (!map) return;
-    const visibili = opzMappa.canali && map.getZoom() >= BV_ZOOM_NOMI_CANALI;
+    const visibili = opzMappa.canali && bvZoom() >= BV_ZOOM_NOMI_CANALI;
     if (!visibili) {
         if (nomiCanaliLayer) { nomiCanaliLayer.clearLayers(); nomiCanaliDisegnati.clear(); }
         return;
@@ -2590,8 +2828,8 @@ async function aggiornaNomiCanali() {
         } finally { nomiCanaliCaricamento = false; }
         if (!opzMappa.canali) return;
     }
-    if (!nomiCanaliLayer) nomiCanaliLayer = L.layerGroup().addTo(map);
-    const area = map.getBounds().pad(0.25), tieni = map.getBounds().pad(0.6);
+    if (!nomiCanaliLayer) nomiCanaliLayer = BvGL.layerGroup().addTo(map);
+    const area = bvRiquadro(0.25), tieni = bvRiquadro(0.6);
     for (const [k, m] of nomiCanaliDisegnati) {
         if (!tieni.contains(m.getLatLng())) { nomiCanaliLayer.removeLayer(m); nomiCanaliDisegnati.delete(k); }
     }
@@ -2599,8 +2837,8 @@ async function aggiornaNomiCanali() {
         if (nomiCanaliDisegnati.size >= BV_MAX_NOMI_CANALI) break;
         const e = nomiCanaliEtichette[i];
         if (nomiCanaliDisegnati.has(i) || !area.contains([e.lat, e.lon])) continue;
-        const icona = L.divIcon({ html: `<span class="bv-canale-lbl">${bvEsc(e.n)}</span>`, className: '', iconSize: [0, 0] });
-        const m = L.marker([e.lat, e.lon], { icon: icona, interactive: false, keyboard: false, zIndexOffset: -500 }).addTo(nomiCanaliLayer);
+        const icona = BvGL.divIcon({ html: `<span class="bv-canale-lbl">${bvEsc(e.n)}</span>`, className: '', iconSize: [0, 0] });
+        const m = BvGL.marker([e.lat, e.lon], { icon: icona, interactive: false, keyboard: false, zIndexOffset: -500 }).addTo(nomiCanaliLayer);
         nomiCanaliDisegnati.set(i, m);
     }
 }
@@ -2618,7 +2856,7 @@ let segnaliLayer = null;
 const segnaliDisegnati = new Map();   // id -> marker
 
 function briccoleAttive() { return !!opzMappa.briccole; }
-function zoomSegnaliOk() { return !!map && map.getZoom() >= BV_ZOOM_SEGNALI; }
+function zoomSegnaliOk() { return !!map && bvZoom() >= BV_ZOOM_SEGNALI; }
 
 const TIPI_SEGNALE = { palo: 'Palo singolo', gruppo: 'Gruppo pali', dama: 'Dama' };
 const etichettaTipoSegnale = (t) => TIPI_SEGNALE[t] || TIPI_SEGNALE.palo;
@@ -2646,7 +2884,7 @@ function aggiornaUiSegnali() {
 }
 
 function iconaSegnale() {
-    return L.divIcon({ html: '<div class="bv-seg-dot-wrap"><div class="bv-seg-dot"></div></div>', className: '', iconSize: [26, 26], iconAnchor: [13, 13] });
+    return BvGL.divIcon({ html: '<div class="bv-seg-dot-wrap"><div class="bv-seg-dot"></div></div>', className: '', iconSize: [26, 26], iconAnchor: [13, 13] });
 }
 
 function svuotaSegnaliMappa() {
@@ -2656,13 +2894,13 @@ function svuotaSegnaliMappa() {
 
 function aggiornaSegnaliMappa() {
     if (!map) return;
-    if (!segnaliLayer) segnaliLayer = L.layerGroup().addTo(map);
+    if (!segnaliLayer) segnaliLayer = BvGL.layerGroup().addTo(map);
     if (!briccoleAttive() || !zoomSegnaliOk()) {
         if (segnaliDisegnati.size) svuotaSegnaliMappa();
         return;
     }
     const perId = new Map(segnali.map(s => [s.id, s]));
-    const area = map.getBounds().pad(0.25), tieni = map.getBounds().pad(0.6);
+    const area = bvRiquadro(0.25), tieni = bvRiquadro(0.6);
     for (const [id, m] of segnaliDisegnati) {
         const s = perId.get(id);
         if (!s || !tieni.contains([s.lat, s.lon])) { segnaliLayer.removeLayer(m); segnaliDisegnati.delete(id); }
@@ -2671,7 +2909,7 @@ function aggiornaSegnaliMappa() {
         if (segnaliDisegnati.size >= BV_MAX_SEGNALI) break;
         if (segnaliDisegnati.has(s.id) || !area.contains([s.lat, s.lon])) continue;
         const titolo = `${etichettaTipoSegnale(s.tipo)}${s.numero ? ' n. ' + s.numero : ''}`;
-        const m = L.marker([s.lat, s.lon], { icon: iconaSegnale(), zIndexOffset: 250, keyboard: false, title: titolo }).addTo(segnaliLayer);
+        const m = BvGL.marker([s.lat, s.lon], { icon: iconaSegnale(), zIndexOffset: 250, keyboard: false, title: titolo }).addTo(segnaliLayer);
         m.on('click', () => { const c = segnali.find(x => x.id === s.id); if (c) apriSchedaSegnale(c); });
         segnaliDisegnati.set(s.id, m);
     }
@@ -2790,7 +3028,7 @@ async function fetchAndUpdateBoats() {
         Object.keys(boatMarkers).forEach(id => {
             if (idsAttuali.has(id)) return;
             oms.removeMarker(boatMarkers[id]);
-            map.removeLayer(boatMarkers[id]);
+            boatMarkers[id].remove();
             delete boatMarkers[id];
         });
         Object.keys(boatHeadings).forEach(id => { if (!idsAttuali.has(id)) delete boatHeadings[id]; });
@@ -2960,14 +3198,14 @@ function rwAvviso(msg) {
 
 // Mezzi live, utente e rotta spariscono dalla mappa mentre si è in rewind (si rimettono all'uscita)
 function rwNascondiLive() {
-    Object.values(boatMarkers).forEach(m => map.removeLayer(m));
-    Object.values(otherUsersMarkers).forEach(m => map.removeLayer(m));
-    if (userMarker) map.removeLayer(userMarker);
+    Object.values(boatMarkers).forEach(m => m.remove());
+    Object.values(otherUsersMarkers).forEach(m => m.remove());
+    if (userMarker) userMarker.remove();
 }
 function rwRimettiLive() {
-    Object.values(boatMarkers).forEach(m => { if (!map.hasLayer(m)) m.addTo(map); });
-    Object.values(otherUsersMarkers).forEach(m => { if (!map.hasLayer(m)) m.addTo(map); });
-    if (userMarker && !map.hasLayer(userMarker)) userMarker.addTo(map);
+    Object.values(boatMarkers).forEach(m => { if (!m._map) m.addTo(map); });
+    Object.values(otherUsersMarkers).forEach(m => { if (!m._map) m.addTo(map); });
+    if (userMarker && !userMarker._map) userMarker.addTo(map);
 }
 
 async function apriRewind() {
@@ -2996,7 +3234,7 @@ async function apriRewind() {
     rewind.attivo = true;
     rwNascondiLive();
     rewind.giorni = new Map(giorni.map(g => [g.date, g]));
-    rewind.layer = L.layerGroup().addTo(map);
+    rewind.layer = BvGL.layerGroup().addTo(map);
     rewind.speedIdx = RW_VELOCITA_INIZIALE;
     rewind.speed = RW_VELOCITA[rewind.speedIdx];
     rewind.playing = false;
@@ -3019,7 +3257,7 @@ function chiudiRewind() {
     clearTimeout(rewind.dt);
     rwChiudiCal();
     closeBateoLiveDrawer();
-    if (rewind.layer) { map.removeLayer(rewind.layer); rewind.layer = null; }
+    if (rewind.layer) { rewind.layer.remove(); rewind.layer = null; }
     rewind.markers = {};
     rewind.boats = new Map();
     rewind.loaded.clear();
@@ -3175,7 +3413,7 @@ function rwDisegna() {
         let m = rewind.markers[id];
         const dir = rwDirezione(b.pts, t);
         if (!m) {
-            m = L.marker(pos, { icon: rwIcona(b, id, dir), zIndexOffset: 1000, keyboard: false });
+            m = BvGL.marker(pos, { icon: rwIcona(b, id, dir), zIndexOffset: 1000, keyboard: false });
             m.on('click', () => rwApriBarca(id));
             m.addTo(rewind.layer);
             m.rwDir = dir;
