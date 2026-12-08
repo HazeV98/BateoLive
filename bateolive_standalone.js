@@ -1724,10 +1724,10 @@ function elaboraBvPosizioneGPS(position) {
         </svg>
     </div>`;
     
-    const userIcon = BvGBvGL.divIcon({ html: svgArrow, className: '', iconSize: [32,32], iconAnchor: [16,16] });
+    const userIcon = BvGL.divIcon({ html: svgArrow, className: '', iconSize: [32,32], iconAnchor: [16,16] });
 
     if (!userMarker) {
-        userMarker = BvGBvGL.marker([coords.latitude, coords.longitude], {
+        userMarker = BvGL.marker([coords.latitude, coords.longitude], {
             icon: userIcon, zIndexOffset: 2000, mapAligned: true
         });
         if (!rewind.attivo) userMarker.addTo(map);
@@ -1913,7 +1913,7 @@ async function sincronizzaPosizioneAltriUtenti() {
                 </div>`;
             }
 
-            const icon = BvGBvGL.divIcon({ html: iconHtml, className: '', iconSize: iconSize, iconAnchor: iconAnchor });
+            const icon = BvGL.divIcon({ html: iconHtml, className: '', iconSize: iconSize, iconAnchor: iconAnchor });
 
             let popupContent = `<div style="text-align:center;">Velocità: ${parseFloat(u.speed || 0).toFixed(1)} km/h</div>`;
             if (u.nome) {
@@ -1931,7 +1931,7 @@ async function sincronizzaPosizioneAltriUtenti() {
                 else if (m.getPopup()) m.getPopup().setContent(popupContent);
                 else m.bindPopup(popupContent);
             } else {
-                const marker = BvGBvGL.marker([u.lat, u.lon], { icon: icon, mapAligned: true }).addTo(map);
+                const marker = BvGL.marker([u.lat, u.lon], { icon: icon, mapAligned: true }).addTo(map);
                 if (!conCorsa) marker.bindPopup(popupContent);
                 marker.on('click', () => {
                     const cu = ultimiUtenti[uid];
