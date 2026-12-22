@@ -1,6 +1,6 @@
 // ==========================================
 // BATEOLIVE STANDALONE - JS MODULE (versione per uso esterno al TPL)
-// Mappa live dei mezzi ACTV, GPS personale con velocità, bussola e orologio, rewind dello storico.
+// Mappa live dei mezzi ACTV, GPS personale con velocità, bussola e orologio.
 // Nessun accesso e nessun navigatore di turno: il nome della barca si imposta dal tasto "nave" e resta salvato
 // su questo dispositivo.
 // Grafica: tema chiaro/scuro (segue il sistema, o il tasto sole/luna), tasto + per i pulsanti, pannelli unità/fermate.
@@ -144,6 +144,8 @@ let customUnitName = '';
 // Identità locale: nome della barca e id anonimo sono salvati sul dispositivo (mai nome o dati personali dell'utente)
 const LS_UNIT_NAME = 'bv_custom_unit';
 const LS_USER_ID = 'bv_user_id';
+const LS_GPS_CENTRA = 'bv_gps_centra';
+const LS_GPS_RUOTA = 'bv_gps_ruota';
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* storage non disponibile: si va avanti senza */ } };
 
@@ -160,16 +162,6 @@ function caricaIdentitaLocale() {
 // Variabili Controllo Vista Mappa
 let followUser = false; 
 let courseUp = false;
-
-// Modalità Rewind (replay dello storico): vedi sezione REWIND in fondo al file
-const rewind = {
-    attivo: false, apertura: false, giorni: new Map(), date: null, min: 0, max: 0, t: 0,
-    playing: false, speed: 10, speedIdx: 3, dragging: false, editing: false,
-    boats: new Map(), markers: {}, layer: null, nVisibili: 0,
-    loaded: new Set(), loading: new Set(), pending: 0, sessione: 0, errore: false,
-    raf: null, lastTs: 0, lastDraw: 0, lastPota: 0, dirty: true, dt: null,
-    cal: { y: 0, m: 0 }
-};
 
 const ACTV_COLORS = {
     '1': { bg: '#ffffff', text: '#000000', border: '#000000' },
@@ -712,8 +704,6 @@ export function initUIBateoLive() {
         /* ---------- Tasti fluttuanti ---------- */
         .bv-profile-btn, .bv-fab { width: 45px; height: 45px; border-radius: 50%; background: var(--bv-glass); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--bv-border); box-shadow: var(--bv-shadow); display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--bv-primary); transition: transform 0.2s, background 0.2s, color 0.2s; }
         .bv-profile-btn { position: absolute; top: calc(20px + env(safe-area-inset-top, 0px)); left: 20px; z-index: 3000; padding: 0; font-size: 18px; }
-        #bv-rw-back { display: none; }
-        #modal-bateolive-main.rewind-on #bv-rw-back { display: flex; }
         .bv-fab { font-size: 18px; }
         .bv-fab.active { background: var(--bv-primary); border-color: var(--bv-primary); color: #fff; }
         .bv-fab:hover { transform: scale(1.05); }
@@ -915,59 +905,11 @@ export function initUIBateoLive() {
         #modal-bateolive-main ::-webkit-scrollbar-track { background: transparent; }
         #modal-bateolive-main ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.4); border-radius: 10px; }
 
-        /* ---------- Rewind ---------- */
-        #modal-bateolive-main.rewind-on .bv-fab-container,
-        #modal-bateolive-main.rewind-on .bv-fab-menu,
-        #modal-bateolive-main.rewind-on .bv-zoom,
-        #modal-bateolive-main.rewind-on .bv-hud-compass,
-        #modal-bateolive-main.rewind-on .bv-hud-speed,
-        #modal-bateolive-main.rewind-on .bv-hud-status,
-        #modal-bateolive-main.rewind-on .bv-error-banner { display: none !important; }
-        #modal-bateolive-main.rewind-on #bv-drawer { top: calc(78px + env(safe-area-inset-top, 0px)); max-height: calc(100% - 78px - 190px - env(safe-area-inset-top, 0px)); }
-
-        .bv-rw-datebar { display: none; position: absolute; top: calc(20px + env(safe-area-inset-top, 0px)); left: 75px; right: 20px; max-width: 420px; height: 45px; z-index: 1500; align-items: center; justify-content: center; gap: 10px; padding: 0 16px; box-sizing: border-box; border: 1px solid var(--bv-border); border-radius: 22px; background: var(--bv-glass); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); box-shadow: var(--bv-shadow); color: var(--bv-primary); font-size: 14px; font-weight: 700; line-height: 1; font-family: inherit; cursor: pointer; }
-        .bv-rw-datebar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .bv-rw-datebar i:last-child { font-size: 11px; opacity: 0.7; }
-        #modal-bateolive-main.rewind-on .bv-rw-datebar { display: flex; }
-
-        .bv-rw-panel { display: none; position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); width: min(560px, calc(100% - 24px)); box-sizing: border-box; z-index: 1500; padding: 10px 16px 12px; border-radius: 20px; background: var(--bv-glass); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border: 1px solid var(--bv-border); box-shadow: var(--bv-shadow); font-family: inherit; }
-        #modal-bateolive-main.rewind-on .bv-rw-panel { display: block; }
-        .bv-rw-slider-wrap { position: relative; padding-top: 40px; }
-        .bv-rw-bubble { position: absolute; top: 0; left: 0; transform: translateX(-50%); background: var(--bv-primary); border-radius: 10px; padding: 4px 6px; box-shadow: 0 3px 10px rgba(0,0,0,0.3); z-index: 2; }
-        .bv-rw-bubble::after { content: ''; position: absolute; top: 100%; left: calc(50% + var(--arrow, 0px)); transform: translateX(-50%); border: 6px solid transparent; border-top-color: var(--bv-primary); }
-        .bv-rw-bubble input { width: 96px; border: 0; background: transparent; color: #fff; text-align: center; font-size: 16px; font-weight: 800; font-family: inherit; font-variant-numeric: tabular-nums; outline: none; padding: 2px 0; margin: 0; box-sizing: border-box; }
-        .bv-rw-bubble input:focus { background: rgba(255,255,255,0.18); border-radius: 6px; }
-        .bv-rw-range { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 28px; margin: 0; background: transparent; cursor: pointer; }
-        .bv-rw-range:focus { outline: none; }
-        .bv-rw-range::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, var(--bv-primary) var(--p, 0%), var(--bv-fill-2) var(--p, 0%)); }
-        .bv-rw-range::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -8px; border-radius: 50%; background: #fff; border: 3px solid var(--bv-primary); box-shadow: 0 2px 6px rgba(0,0,0,0.3); }
-        .bv-rw-range::-moz-range-track { height: 6px; border-radius: 3px; background: var(--bv-fill-2); }
-        .bv-rw-range::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--bv-primary); }
-        .bv-rw-range::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: #fff; border: 3px solid var(--bv-primary); box-shadow: 0 2px 6px rgba(0,0,0,0.3); }
-        .bv-rw-ends { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; color: var(--bv-muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
-        .bv-rw-controls { display: flex; align-items: center; justify-content: center; gap: 22px; margin-top: 8px; }
-        .bv-rw-controls button { border: 0; border-radius: 50%; cursor: pointer; display: flex; align-items: center; justify-content: center; width: 46px; height: 46px; font-size: 18px; color: var(--bv-primary); background: var(--bv-tint); }
-        .bv-rw-controls button:disabled { opacity: 0.35; cursor: default; }
-        #bv-rw-play { width: 58px; height: 58px; font-size: 22px; background: var(--bv-primary); color: #fff; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
-        .bv-rw-speed { text-align: center; margin-top: 6px; font-size: 12px; font-weight: 700; color: var(--bv-muted); }
-
-        .bv-rw-cal { max-width: 340px; }
-        .bv-rw-cal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-        .bv-rw-cal-head button { width: 36px; height: 36px; border: 0; border-radius: 50%; background: var(--bv-tint); color: var(--bv-primary); cursor: pointer; }
-        .bv-rw-cal-head button:disabled { opacity: 0.3; cursor: default; }
-        .bv-rw-cal-title { font-weight: 800; color: var(--bv-text); font-size: 15px; }
-        .bv-rw-cal-dow, .bv-rw-cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; text-align: center; }
-        .bv-rw-cal-dow span { font-size: 11px; font-weight: 700; color: var(--bv-muted); padding: 4px 0; }
-        .bv-rw-day { aspect-ratio: 1; border: 0; border-radius: 50%; padding: 0; background: transparent; color: var(--bv-muted); opacity: 0.45; font-size: 14px; font-weight: 600; font-family: inherit; cursor: default; }
-        .bv-rw-day.has { color: var(--bv-primary); background: var(--bv-tint); opacity: 1; font-weight: 800; cursor: pointer; }
-        .bv-rw-day.sel { background: var(--bv-primary); color: #fff; opacity: 1; }
-
         /* ---------- Schermi stretti: il pannello diventa un foglio dal basso, la mappa resta visibile ---------- */
         @media (max-width: 599px) {
             #bv-drawer { top: auto; left: 10px; right: 10px; width: auto; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); max-height: 60%; transform: translateY(24px); }
             #bv-drawer.open { transform: none; }
             #modal-bateolive-main:has(#bv-drawer.open) .bv-zoom { opacity: 0; pointer-events: none; }
-            #modal-bateolive-main.rewind-on #bv-drawer { top: auto; bottom: 190px; max-height: calc(100% - 78px - 190px - env(safe-area-inset-top, 0px)); }
         }
 
         @media (prefers-reduced-motion: reduce) {
@@ -980,11 +922,6 @@ export function initUIBateoLive() {
     </style>
 
     <div id="modal-bateolive-main">
-
-        <!-- Indietro (visibile solo in rewind) -->
-        <button id="bv-rw-back" class="bv-profile-btn" type="button" onclick="chiudiRewind()" title="Torna alla mappa" aria-label="Torna alla mappa">
-            <i class="fa-solid fa-arrow-left"></i>
-        </button>
 
         <div id="bv-map-wrapper">
             <div id="bv-map"></div>
@@ -1028,7 +965,6 @@ export function initUIBateoLive() {
             <div id="bv-fab-settings" class="bv-fab" onclick="apriImpostazioniModal()" role="button" title="Impostazioni" aria-label="Impostazioni">
                 <i class="fa-solid fa-gear"></i>
             <span class="bv-fab-lbl">Impostazioni</span></div>
-            <div id="bv-fab-rewind" class="bv-fab" onclick="apriRewind()" title="Rewind: rivedi i movimenti passati"><i class="fa-solid fa-clock-rotate-left"></i><span class="bv-fab-lbl">Rewind</span></div>
             <div class="bv-fab" onclick="apriBateoLiveSearchModal()" title="Cerca mezzo o fermata"><i class="fa-solid fa-magnifying-glass"></i><span class="bv-fab-lbl">Cerca</span></div>
             <div class="bv-fab" onclick="apriBateoLiveFilterModal()" title="Filtra linee"><i class="fa-solid fa-filter"></i><span class="bv-fab-lbl">Filtra linee</span></div>
         </div>
@@ -1057,39 +993,6 @@ export function initUIBateoLive() {
             <div id="bv-drawer-content"></div>
         </div>
 
-        <!-- Rewind: barra data, controlli di riproduzione, calendario -->
-        <button id="bv-rw-datebar" class="bv-rw-datebar" type="button" aria-label="Scegli la data">
-            <i class="fa-regular fa-calendar"></i><span id="bv-rw-datetxt">--</span><i class="fa-solid fa-chevron-down"></i>
-        </button>
-
-        <div id="bv-rw-panel" class="bv-rw-panel">
-            <div id="bv-rw-slider-wrap" class="bv-rw-slider-wrap">
-                <div id="bv-rw-bubble" class="bv-rw-bubble">
-                    <input id="bv-rw-time" type="text" inputmode="numeric" maxlength="8" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Orario">
-                </div>
-                <input id="bv-rw-range" class="bv-rw-range" type="range" min="0" max="1" step="1" value="0" aria-label="Scorri nel tempo">
-            </div>
-            <div class="bv-rw-ends"><span id="bv-rw-min">--:--</span><span id="bv-rw-max">--:--</span></div>
-            <div class="bv-rw-controls">
-                <button id="bv-rw-slower" type="button" aria-label="Più lento"><i class="fa-solid fa-backward"></i></button>
-                <button id="bv-rw-play" type="button" aria-label="Play / Pausa"><i class="fa-solid fa-play"></i></button>
-                <button id="bv-rw-faster" type="button" aria-label="Più veloce"><i class="fa-solid fa-forward"></i></button>
-            </div>
-            <div id="bv-rw-speed" class="bv-rw-speed"></div>
-        </div>
-
-        <div id="bv-rw-cal-modal" class="bv-modal-overlay">
-            <div class="bv-modal bv-rw-cal">
-                <div class="bv-rw-cal-head">
-                    <button id="bv-rw-cal-prev" type="button" aria-label="Mese precedente"><i class="fa-solid fa-chevron-left"></i></button>
-                    <span id="bv-rw-cal-title" class="bv-rw-cal-title"></span>
-                    <button id="bv-rw-cal-next" type="button" aria-label="Mese successivo"><i class="fa-solid fa-chevron-right"></i></button>
-                </div>
-                <div class="bv-rw-cal-dow"><span>L</span><span>M</span><span>M</span><span>G</span><span>V</span><span>S</span><span>D</span></div>
-                <div id="bv-rw-cal-grid" class="bv-rw-cal-grid"></div>
-            </div>
-        </div>
-
         <!-- Impostazioni: interruttori e comandi che prima erano tasti sulla mappa -->
         <div id="bv-imp-modal" class="bv-modal-overlay" onclick="chiudiBateoLiveModals(event)">
             <div class="bv-modal" onclick="event.stopPropagation()">
@@ -1101,13 +1004,13 @@ export function initUIBateoLive() {
                     <div id="bv-fab-tema" class="bv-imp-riga bv-fab-tema" onclick="toggleBvTema()" role="button" aria-pressed="false">
                         <i class="fa-solid fa-moon"></i><span class="bv-imp-lbl">Tema scuro</span><span class="bv-sw"><i></i></span>
                     </div>
-                    <div id="bv-fab-center" class="bv-imp-riga" style="display:none" onclick="toggleBvCenterMap()" role="button" aria-pressed="false">
+                    <div id="bv-fab-center" class="bv-imp-riga" onclick="toggleBvCenterMap()" role="button" aria-pressed="false">
                         <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M12 2L4 20L12 17L20 20L12 2Z"/></svg><span class="bv-imp-lbl">Centra sulla posizione</span><span class="bv-sw"><i></i></span>
                     </div>
-                    <div id="bv-fab-rotate" class="bv-imp-riga" style="display:none" onclick="toggleBvMapRotation()" role="button" aria-pressed="false">
+                    <div id="bv-fab-rotate" class="bv-imp-riga" onclick="toggleBvMapRotation()" role="button" aria-pressed="false">
                         <i class="fa-regular fa-compass"></i><span class="bv-imp-lbl">Ruota mappa</span><span class="bv-sw"><i></i></span>
                     </div>
-                    <div id="bv-fab-unit" class="bv-imp-riga bv-imp-azione" style="display:none" onclick="chiudiImpostazioniModal(); apriBateoLiveUnitModal()" role="button" title="Nome della tua barca">
+                    <div id="bv-fab-unit" class="bv-imp-riga bv-imp-azione" onclick="chiudiImpostazioniModal(); apriBateoLiveUnitModal()" role="button" title="Nome della tua barca">
                         <i class="fa-solid fa-ship"></i><span class="bv-imp-lbl">Nome barca</span><i class="fa-solid fa-chevron-right bv-imp-freccia"></i>
                     </div>
                 </div>
@@ -1219,11 +1122,8 @@ export function initUIBateoLive() {
     aggiornaFabSimulate();
     window.zoomBvMappa = zoomBvMappa;
     window.toggleBvTema = toggleBvTema;
-    window.apriRewind = apriRewind;
-    window.chiudiRewind = chiudiRewind;
 
     avviaOrologioHud();
-    initRewindUI();
 
     document.getElementById('bv-search-input').addEventListener('input', async function(e) {
         const q = e.target.value.toLowerCase().trim();
@@ -1432,6 +1332,7 @@ function bvMessaggioHud(testo, ms = 2500) {
 
 // Finestra "Stile mappa": base (OpenStreetMap / satellitare) e, sotto, le opzioni dei livelli (chiuse di base)
 function apriImpostazioniModal() {
+    bvMostraPrefGps();
     const m = document.getElementById('bv-imp-modal');
     if (!m) return;
     m.classList.add('active');
@@ -1611,7 +1512,32 @@ function aggiornaBvZoomBtn() {
     if (zout) zout.classList.toggle('disabled', bvZoom() <= bvZoomMin() + 0.01);
 }
 
+// Preferenze "Centra" e "Ruota mappa": valgono all'accensione del GPS (attive se mai modificate)
+const bvPrefGps = (chiave) => lsGet(chiave) !== '0';
+const bvGpsAcceso = () => document.getElementById('bv-fab-gps').classList.contains('active');
+
+function bvMostraPrefGps() {
+    if (bvGpsAcceso()) return;   // a GPS acceso gli interruttori mostrano lo stato reale
+    document.getElementById('bv-fab-center').classList.toggle('active', bvPrefGps(LS_GPS_CENTRA));
+    document.getElementById('bv-fab-rotate').classList.toggle('active', bvPrefGps(LS_GPS_RUOTA));
+}
+
+// La rotazione richiede la centratura: le due preferenze restano coerenti
+function bvSalvaPrefGps(chiave, attiva) {
+    lsSet(chiave, attiva ? '1' : '0');
+    if (chiave === LS_GPS_RUOTA && attiva) lsSet(LS_GPS_CENTRA, '1');
+    if (chiave === LS_GPS_CENTRA && !attiva) lsSet(LS_GPS_RUOTA, '0');
+}
+
 function toggleBvCenterMap(forceState = null) {
+    if (forceState === null) {   // tocco dalle Impostazioni
+        if (!bvGpsAcceso()) {
+            bvSalvaPrefGps(LS_GPS_CENTRA, !bvPrefGps(LS_GPS_CENTRA));
+            bvMostraPrefGps();
+            return;
+        }
+        bvSalvaPrefGps(LS_GPS_CENTRA, !followUser);
+    }
     followUser = forceState !== null ? forceState : !followUser;
     document.getElementById('bv-fab-center').classList.toggle('active', followUser);
     
@@ -1625,6 +1551,14 @@ function toggleBvCenterMap(forceState = null) {
 }
 
 function toggleBvMapRotation(forceState = null) {
+    if (forceState === null) {   // tocco dalle Impostazioni
+        if (!bvGpsAcceso()) {
+            bvSalvaPrefGps(LS_GPS_RUOTA, !bvPrefGps(LS_GPS_RUOTA));
+            bvMostraPrefGps();
+            return;
+        }
+        bvSalvaPrefGps(LS_GPS_RUOTA, !courseUp);
+    }
     courseUp = forceState !== null ? forceState : !courseUp;
     const fabRot = document.getElementById('bv-fab-rotate');
     fabRot.classList.toggle('active', courseUp);
@@ -1649,8 +1583,6 @@ function toggleBvGPS() {
     const hudCompass = document.getElementById('bv-hud-compass');
     const hudSpeed = document.getElementById('bv-hud-speed');
     const hudStatus = document.getElementById('bv-hud-status');
-    const fabCenter = document.getElementById('bv-fab-center');
-    const fabRotate = document.getElementById('bv-fab-rotate');
 
     if (fab.classList.contains('active')) {
         fab.classList.remove('active');
@@ -1658,11 +1590,9 @@ function toggleBvGPS() {
         hudCompass.style.display = 'none';
         hudSpeed.style.display = 'none';
         hudStatus.style.display = 'none';
-        fabCenter.style.display = 'none';
-        fabRotate.style.display = 'none';
-        document.getElementById('bv-fab-unit').style.display = 'none';
         toggleBvCenterMap(false);
         toggleBvMapRotation(false);
+        bvMostraPrefGps();
         
         azzeraLimiteVelocita();
         if (watchId) navigator.geolocation.clearWatch(watchId);
@@ -1677,12 +1607,9 @@ function toggleBvGPS() {
         hudStatus.style.display = 'block';
         hudStatus.innerText = "Acquisizione GPS...";
         hudStatus.style.background = "rgba(0,0,0,0.6)";
-        fabCenter.style.display = 'flex';
-        fabRotate.style.display = 'flex';
-        document.getElementById('bv-fab-unit').style.display = 'flex';
         
-        toggleBvCenterMap(true);
-        toggleBvMapRotation(true);   // col GPS acceso la mappa ruota subito con la rotta
+        toggleBvCenterMap(bvPrefGps(LS_GPS_CENTRA));
+        toggleBvMapRotation(bvPrefGps(LS_GPS_RUOTA));
         speedHistory = [];
         bvZoomGpsDaFare = true;   // al primo fix GPS si imposta lo zoom per vedere ~300 m davanti
         
@@ -1730,7 +1657,7 @@ function elaboraBvPosizioneGPS(position) {
         userMarker = BvGL.marker([coords.latitude, coords.longitude], {
             icon: userIcon, zIndexOffset: 2000, mapAligned: true
         });
-        if (!rewind.attivo) userMarker.addTo(map);
+        userMarker.addTo(map);
     } else {
         userMarker.setLatLng([coords.latitude, coords.longitude]);
         userMarker.setIcon(userIcon);
@@ -1875,12 +1802,11 @@ function renderUserDrawer(uid) {
 }
 
 async function sincronizzaPosizioneAltriUtenti() {
-    if (!map || !currentUserId || rewind.attivo) return;
+    if (!map || !currentUserId) return;
     try {
         const response = await fetch(`${API_URL}/api/users/live`);
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const users = await response.json();
-        if (rewind.attivo) return;
         const activeIds = Object.keys(users);
 
         const nextHiddenActvUnitNames = new Set();
@@ -1975,7 +1901,6 @@ function unlockBateoLiveMap() {
 }
 
 function chiudiBateoLive() {
-    if (rewind.attivo) chiudiRewind();
     document.getElementById('modal-bateolive-main').style.display = 'none';
     closeBateoLiveDrawer();
     segnaliCaricati = false;   // alla prossima apertura si rilegge l'elenco dei segnali
@@ -1983,9 +1908,6 @@ function chiudiBateoLive() {
     document.getElementById('bv-hud-compass').style.display = 'none';
     document.getElementById('bv-hud-speed').style.display = 'none';
     fermaOrologioHud();
-    document.getElementById('bv-fab-center').style.display = 'none';
-    document.getElementById('bv-fab-rotate').style.display = 'none';
-    document.getElementById('bv-fab-unit').style.display = 'none';
     toggleBvMenu(false);
     document.getElementById('bv-fab-gps').classList.remove('active');
     
@@ -2390,7 +2312,6 @@ async function renderBoatDrawer(boat) {
 }
 
 async function renderStopDrawer(stop) {
-    if (rewind.attivo) return; // in rewind le fermate non mostrano i dati live
     activeSelection = { type: 'stop', data: stop };
     const fermataBus = Array.isArray(stop.modi) && !stop.modi.includes('nav');
     const opts = { badge: `<span class="bv-dh-ico"><i class="fa-solid ${fermataBus ? 'fa-bus' : 'fa-anchor'}"></i></span>`, sub: fermataBus ? 'Fermata bus' : 'Fermata' };
@@ -3009,7 +2930,7 @@ async function bvSegnaliPdf() {
 }
 
 async function fetchAndUpdateBoats() {
-    if (!map || rewind.attivo) return;
+    if (!map) return;
     try {
         const q = bvMostraSimulate ? '?sim=1' : '';
         const [response, resBus] = await Promise.all([
@@ -3019,7 +2940,6 @@ async function fetchAndUpdateBoats() {
         if (!response.ok) throw new Error('HTTP ' + response.status);
         let boats = await response.json();
         if (resBus && resBus.ok) { try { boats = boats.concat(await resBus.json()); } catch (e) { /* bus non leggibili: solo battelli */ } }
-        if (rewind.attivo) return;
         globalBoats = boats;
         showBateoLiveError(false);
 
@@ -3103,613 +3023,4 @@ function fermaOrologioHud() {
     if (hudObserver) { hudObserver.disconnect(); hudObserver = null; }
 }
 
-// ==========================================
-// REWIND: rivedi come si sono mossi i mezzi in un giorno registrato dal server.
-// Il server filtra e riduce i dati (/api/history/...): qui si scaricano solo finestre da 10 minuti,
-// si uniscono per battello e si interpola linearmente tra una posizione registrata e la successiva.
-// ==========================================
-const RW_TZ = 'Europe/Rome';           // i giorni dello storico seguono il fuso del server
-const RW_VELOCITA = [1, 2, 5, 10, 30, 60, 120, 300];
-const RW_VELOCITA_INIZIALE = 3;        // x10
-const RW_CHUNK = 600;                  // secondi di storico per richiesta
-const RW_MARGINE = 60;                 // ogni richiesta copre un minuto in più per lato, così a cavallo dei blocchi si interpola senza buchi
-const RW_STEP = 10;                    // secondi minimi tra due punti dello stesso battello
-const RW_GAP_MAX = 150;                // oltre questo buco tra due punti non si interpola (il battello non era registrato)
-const RW_HOLD = 90;                    // dopo l'ultimo punto noto il battello resta fermo ancora per tanto, poi sparisce
-const RW_MEMORIA = 5400;               // dati più lontani di così dalla posizione attuale vengono scartati (più del massimo precaricamento)
-const RW_FPS_MS = 33;
-
-const rwFmt = new Intl.DateTimeFormat('en-GB', {
-    timeZone: RW_TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit'
-});
-
-// unix -> data e ora "a muro" in Europe/Rome
-function rwParti(unix) {
-    const o = {};
-    for (const p of rwFmt.formatToParts(new Date(unix * 1000))) o[p.type] = p.value;
-    return { date: `${o.year}-${o.month}-${o.day}`, h: +o.hour, m: +o.minute, s: +o.second };
-}
-function rwOffset(unix) {
-    const p = rwParti(unix);
-    const [y, mo, d] = p.date.split('-').map(Number);
-    return Date.UTC(y, mo - 1, d, p.h, p.m, p.s) / 1000 - unix;
-}
-// "2026-10-06" + ora a muro -> unix (corretto anche nei giorni del cambio ora)
-function romeToUnix(date, h = 0, m = 0, s = 0) {
-    const [y, mo, d] = date.split('-').map(Number);
-    const asUTC = Date.UTC(y, mo - 1, d, h, m, s) / 1000;
-    const prima = asUTC - rwOffset(asUTC);
-    return asUTC - rwOffset(prima);
-}
-function rwOra(unix, conSecondi = false) {
-    const p = rwParti(unix);
-    return `${pad2(p.h)}:${pad2(p.m)}` + (conSecondi ? ':' + pad2(p.s) : '');
-}
-// "10:30", "10.30.15", "1030", "930", "103015" -> {h, m, s}; null se non valido
-function rwParseOra(txt) {
-    const s = String(txt || '').trim();
-    let h, m, sec = 0;
-    let mt = /^(\d{1,2})[:.,\s](\d{1,2})(?:[:.,\s](\d{1,2}))?$/.exec(s);
-    if (mt) { h = +mt[1]; m = +mt[2]; sec = +(mt[3] || 0); }
-    else if (/^\d{3,6}$/.test(s)) {
-        const d = (s.length === 3 || s.length === 5) ? '0' + s : s;
-        h = +d.slice(0, 2); m = +d.slice(2, 4); sec = d.length === 6 ? +d.slice(4, 6) : 0;
-    } else return null;
-    if (h > 23 || m > 59 || sec > 59) return null;
-    return { h, m, s: sec };
-}
-// unisce due liste di punti [t, lat, lon, ritardo] ordinate per tempo, senza doppioni
-function rwUnisci(a, b) {
-    const tutti = a.concat(b).sort((x, y) => x[0] - y[0]);
-    const out = [];
-    for (const p of tutti) if (!out.length || out[out.length - 1][0] !== p[0]) out.push(p);
-    return out;
-}
-// posizione di un battello all'istante t: interpolazione lineare tra due punti registrati
-function rwPosizione(pts, t) {
-    const n = pts.length;
-    if (!n || t < pts[0][0]) return null;
-    let lo = 0, hi = n - 1;
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pts[mid][0] <= t) lo = mid; else hi = mid - 1; }
-    const a = pts[lo], b = pts[lo + 1];
-    if (!b || b[0] - a[0] > RW_GAP_MAX) return (t - a[0] <= RW_HOLD) ? [a[1], a[2]] : null;
-    const f = (t - a[0]) / (b[0] - a[0]);
-    return [a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
-}
-const rwChunk = (t) => Math.floor(t / RW_CHUNK);
-
-// celle del calendario di un mese (settimana da lunedì): null = vuota, altrimenti {key, d, has, sel}
-function rwCalGriglia(y, m, giorni, selezionato) {
-    const vuote = (new Date(y, m, 1).getDay() + 6) % 7;
-    const n = new Date(y, m + 1, 0).getDate();
-    const celle = Array(vuote).fill(null);
-    for (let d = 1; d <= n; d++) {
-        const key = `${y}-${pad2(m + 1)}-${pad2(d)}`;
-        celle.push({ key, d, has: giorni.has(key), sel: key === selezionato });
-    }
-    return celle;
-}
-
-function rwAvviso(msg) {
-    showBateoLiveError(true, msg);
-    setTimeout(() => showBateoLiveError(false), 3500);
-}
-
-// Mezzi live, utente e rotta spariscono dalla mappa mentre si è in rewind (si rimettono all'uscita)
-function rwNascondiLive() {
-    Object.values(boatMarkers).forEach(m => m.remove());
-    Object.values(otherUsersMarkers).forEach(m => m.remove());
-    if (userMarker) userMarker.remove();
-}
-function rwRimettiLive() {
-    Object.values(boatMarkers).forEach(m => { if (!m._map) m.addTo(map); });
-    Object.values(otherUsersMarkers).forEach(m => { if (!m._map) m.addTo(map); });
-    if (userMarker && !userMarker._map) userMarker.addTo(map);
-}
-
-async function apriRewind() {
-    if (!map || rewind.attivo || rewind.apertura) return;
-    rewind.apertura = true;
-    let giorni;
-    try {
-        const res = await fetch(`${API_URL}/api/history/days`);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        giorni = (await res.json()).filter(g => g && Array.isArray(g.hours) && g.hours.length);
-    } catch (e) {
-        console.error('Rewind: storico non raggiungibile', e);
-        rewind.apertura = false;
-        rwAvviso('Impossibile caricare lo storico. Riprova.');
-        return;
-    }
-    rewind.apertura = false;
-    if (!giorni.length) { rwAvviso('Nessuna registrazione disponibile per ora.'); return; }
-    giorni.sort((a, b) => b.date.localeCompare(a.date));
-
-    closeBateoLiveDrawer();
-    chiudiBateoLiveModals({ target: { classList: { contains: () => true } } });
-    if (courseUp) toggleBvMapRotation(false);
-    if (followUser) toggleBvCenterMap(false);
-
-    rewind.attivo = true;
-    rwNascondiLive();
-    rewind.giorni = new Map(giorni.map(g => [g.date, g]));
-    rewind.layer = BvGL.layerGroup().addTo(map);
-    rewind.speedIdx = RW_VELOCITA_INIZIALE;
-    rewind.speed = RW_VELOCITA[rewind.speedIdx];
-    rewind.playing = false;
-
-    document.getElementById('modal-bateolive-main').classList.add('rewind-on');
-
-    rwImpostaGiorno(giorni[0].date);
-    rwSetPlaying(false);
-    rewind.lastTs = 0;
-    rewind.raf = requestAnimationFrame(rwTick);
-}
-
-function chiudiRewind() {
-    if (!rewind.attivo) return;
-    rewind.attivo = false;
-    rewind.playing = false;
-    if (rewind.raf) cancelAnimationFrame(rewind.raf);
-    rewind.raf = null;
-    rewind.sessione++;                 // scarta i caricamenti ancora in corso
-    clearTimeout(rewind.dt);
-    rwChiudiCal();
-    closeBateoLiveDrawer();
-    if (rewind.layer) { rewind.layer.remove(); rewind.layer = null; }
-    rewind.markers = {};
-    rewind.boats = new Map();
-    rewind.loaded.clear();
-    rewind.loading.clear();
-
-    document.getElementById('modal-bateolive-main').classList.remove('rewind-on');
-
-    rwRimettiLive();
-    fetchAndUpdateBoats();
-    sincronizzaPosizioneAltriUtenti();
-}
-
-// Cambia giorno (o imposta il primo): azzera i dati, calcola l'intervallo della barra e carica i blocchi attorno a tInit
-function rwImpostaGiorno(date, tInit) {
-    rewind.sessione++;
-    rewind.date = date;
-    rewind.boats = new Map();
-    rewind.loaded.clear();
-    rewind.loading.clear();
-    rewind.pending = 0;
-    rewind.errore = false;
-    if (rewind.layer) rewind.layer.clearLayers();
-    rewind.markers = {};
-
-    const ore = rewind.giorni.get(date).hours.map(Number).sort((a, b) => a - b);
-    rewind.min = romeToUnix(date, ore[0]);
-    rewind.max = romeToUnix(date, ore[ore.length - 1] + 1);
-    const ora = Math.floor(Date.now() / 1000);
-    if (rewind.min < ora && ora < rewind.max) rewind.max = ora;      // oggi: non oltre adesso
-
-    let t = tInit;
-    if (t === undefined) t = (ora > rewind.min && ora <= rewind.max) ? ora - 1800 : rewind.min;
-    rewind.t = Math.min(Math.max(t, rewind.min), rewind.max);
-
-    const d = new Date(...date.split('-').map((v, i) => i === 1 ? v - 1 : +v));
-    const txt = d.toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-    document.getElementById('bv-rw-datetxt').textContent = txt.charAt(0).toUpperCase() + txt.slice(1);
-    document.getElementById('bv-rw-min').textContent = rwOra(rewind.min);
-    document.getElementById('bv-rw-max').textContent = rwOra(rewind.max);
-    rwSetPlaying(false);
-    rwEnsure(rewind.t, 2);
-    rewind.dirty = true;
-    rwAggiornaUI();
-}
-
-// ---------------------------------------------------------------- caricamento dati
-function rwEnsure(t, avanti = 1) {
-    for (let c = rwChunk(t); c <= rwChunk(t) + avanti; c++) {
-        if ((c + 1) * RW_CHUNK < rewind.min || c * RW_CHUNK > rewind.max) continue;
-        rwCaricaChunk(c);
-    }
-}
-
-async function rwCaricaChunk(c) {
-    if (rewind.loaded.has(c) || rewind.loading.has(c)) return;
-    const sessione = rewind.sessione, date = rewind.date;
-    rewind.loading.add(c);
-    rewind.pending++;
-    rwAggiornaEtichetta();
-    try {
-        const a = rwParti(c * RW_CHUNK - RW_MARGINE), b = rwParti((c + 1) * RW_CHUNK + RW_MARGINE);
-        const from = a.date === date ? `${pad2(a.h)}:${pad2(a.m)}` : '00:00';
-        const to = b.date === date ? `${pad2(b.h)}:${pad2(b.m)}` : null;
-        let url = `${API_URL}/api/history/${date}/frames?from=${from}&step=${RW_STEP}`;
-        if (to && to > from) url += `&to=${to}`;
-        const res = await fetch(url);
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const dati = await res.json();
-        if (sessione !== rewind.sessione) return;                 // nel frattempo si è cambiato giorno o si è usciti
-        for (const [id, bt] of Object.entries(dati.boats || {})) {
-            let tb = rewind.boats.get(id);
-            if (!tb) { tb = { line: bt.line, label: bt.label || null, mode: bt.mode || (id.startsWith('bus-') ? 'bus' : 'nav'), pts: [] }; rewind.boats.set(id, tb); }
-            if (bt.color) { tb.color = bt.color; tb.textColor = bt.textColor; tb.border = bt.border; }
-            if (bt.line && bt.line !== '-') tb.line = bt.line;
-            if (bt.label) tb.label = bt.label;
-            tb.pts = rwUnisci(tb.pts, bt.pts);
-        }
-        rewind.loaded.add(c);
-        rewind.errore = false;
-        rewind.dirty = true;
-    } catch (e) {
-        if (sessione !== rewind.sessione) return;
-        console.error('Rewind: errore caricamento', e);
-        rewind.errore = true;
-        rwSetPlaying(false);
-    } finally {
-        if (sessione === rewind.sessione) {
-            rewind.loading.delete(c);
-            rewind.pending = Math.max(0, rewind.pending - 1);
-            rwAggiornaEtichetta();
-        }
-    }
-}
-
-// libera memoria: via i dati troppo lontani dall'istante attuale (si riscaricano se servono)
-function rwPota() {
-    const c0 = rwChunk(rewind.t - RW_MEMORIA), c1 = rwChunk(rewind.t + RW_MEMORIA);
-    rewind.boats.forEach((b, id) => {
-        b.pts = b.pts.filter(p => { const c = rwChunk(p[0]); return c >= c0 && c <= c1; });
-        if (!b.pts.length) rewind.boats.delete(id);
-    });
-    for (const c of [...rewind.loaded]) if (c < c0 || c > c1) rewind.loaded.delete(c);
-}
-
-// ---------------------------------------------------------------- riproduzione e disegno
-function rwTick(ts) {
-    if (!rewind.attivo) return;
-    rewind.raf = requestAnimationFrame(rwTick);
-    const dt = rewind.lastTs ? Math.min((ts - rewind.lastTs) / 1000, 0.25) : 0;
-    rewind.lastTs = ts;
-
-    if (rewind.playing && !rewind.dragging && !rewind.editing) {
-        if (rewind.loaded.has(rwChunk(rewind.t))) {
-            rewind.t += dt * rewind.speed;
-            if (rewind.t >= rewind.max) { rewind.t = rewind.max; rwSetPlaying(false); }
-        }
-        // precarica i blocchi davanti, in proporzione alla velocità
-        rwEnsure(rewind.t, Math.min(8, Math.ceil(rewind.speed * 8 / RW_CHUNK) + 1));
-        rewind.dirty = true;
-    }
-    if (ts - rewind.lastPota > 10000) { rewind.lastPota = ts; rwPota(); }
-    if (rewind.dirty && (!rewind.playing || ts - rewind.lastDraw >= RW_FPS_MS)) {
-        rewind.lastDraw = ts;
-        rewind.dirty = false;
-        rwDisegna();
-    }
-}
-
-// direzione di marcia all'istante t: dal segmento registrato che contiene t (null se fermo o senza dati)
-function rwDirezione(pts, t) {
-    const n = pts.length;
-    if (n < 2 || t < pts[0][0]) return null;
-    let lo = 0, hi = n - 1;
-    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pts[mid][0] <= t) lo = mid; else hi = mid - 1; }
-    const a = pts[lo], b = pts[lo + 1];
-    if (!b || b[0] - a[0] > RW_GAP_MAX) return null;
-    if (bvDistanzaM(a[1], a[2], b[1], b[2]) < BV_MOVIMENTO_MIN_M) return null;
-    return Math.round(bvRotta(a[1], a[2], b[1], b[2]));
-}
-
-// stessa goccia (battelli) o pillola (bus) della mappa live; dir = direzione di marcia o null se ancora ignota
-function rwIcona(b, id, dir) {
-    return iconaMezzo({ id: 'rw:' + id, line: b.line || '-', mode: b.mode, color: b.color, textColor: b.textColor, border: b.border, heading: dir === null ? undefined : dir, lat: 0, lon: 0, simulated: false });
-}
-
-function rwDisegna() {
-    if (!rewind.layer) return;
-    const t = rewind.t, visibili = new Set();
-    rewind.boats.forEach((b, id) => {
-        const pos = rwPosizione(b.pts, t);
-        if (!pos) return;
-        visibili.add(id);
-        let m = rewind.markers[id];
-        const dir = rwDirezione(b.pts, t);
-        if (!m) {
-            m = BvGL.marker(pos, { icon: rwIcona(b, id, dir), zIndexOffset: 1000, keyboard: false });
-            m.on('click', () => rwApriBarca(id));
-            m.addTo(rewind.layer);
-            m.rwDir = dir;
-            m.rwChiave = `${b.line}|${b.mode}|${b.color}|${dir === null ? 'x' : Math.round(dir / 8)}`;
-            rewind.markers[id] = m;
-        } else {
-            if (dir !== null) m.rwDir = dir;                    // fermo o senza dati: resta l'ultima direzione nota
-            const chiave = `${b.line}|${b.mode}|${b.color}|${m.rwDir === null ? 'x' : Math.round(m.rwDir / 8)}`;
-            if (m.rwChiave !== chiave) { m.setIcon(rwIcona(b, id, m.rwDir)); m.rwChiave = chiave; } // l'icona si rifa solo se cambia linea o la direzione (a passi di 8 gradi)
-            m.setLatLng(pos);
-        }
-    });
-    for (const id of Object.keys(rewind.markers)) {
-        if (!visibili.has(id)) { rewind.layer.removeLayer(rewind.markers[id]); delete rewind.markers[id]; }
-    }
-    rewind.nVisibili = visibili.size;
-    rwAggiornaUI();
-    rwAggiornaBarca();
-}
-
-function rwSetPlaying(si) {
-    rewind.playing = si;
-    const btn = document.getElementById('bv-rw-play');
-    if (btn) btn.innerHTML = si ? '<i class="fa-solid fa-pause"></i>' : '<i class="fa-solid fa-play"></i>';
-    rewind.dirty = true;
-}
-
-function rwAggiornaEtichetta() {
-    const el = document.getElementById('bv-rw-speed');
-    if (!el) return;
-    let txt = `×${rewind.speed}`;
-    if (rewind.errore) txt = 'Errore di rete: riprova con Play';
-    else if (rewind.pending > 0 && !rewind.loaded.has(rwChunk(rewind.t))) txt = 'Caricamento…';
-    else txt += ` · ${rewind.nVisibili || 0} mezzi`;
-    el.textContent = txt;
-    document.getElementById('bv-rw-slower').disabled = rewind.speedIdx === 0;
-    document.getElementById('bv-rw-faster').disabled = rewind.speedIdx === RW_VELOCITA.length - 1;
-}
-
-// barra, fumetto con l'ora e etichetta
-function rwAggiornaUI() {
-    const range = document.getElementById('bv-rw-range');
-    const span = Math.max(1, rewind.max - rewind.min);
-    range.max = String(span);
-    if (!rewind.dragging) range.value = String(Math.round(rewind.t - rewind.min));
-    const pct = Math.min(1, Math.max(0, (rewind.t - rewind.min) / span));
-    range.style.setProperty('--p', (pct * 100).toFixed(2) + '%');
-
-    const wrap = document.getElementById('bv-rw-slider-wrap');
-    const bubble = document.getElementById('bv-rw-bubble');
-    const W = wrap.clientWidth, bw = bubble.offsetWidth || 100;
-    const thumbX = 11 + pct * Math.max(0, W - 22);
-    const x = Math.min(Math.max(thumbX, bw / 2), Math.max(bw / 2, W - bw / 2));
-    bubble.style.left = x + 'px';
-    bubble.style.setProperty('--arrow', (thumbX - x) + 'px');
-
-    const inp = document.getElementById('bv-rw-time');
-    if (!rewind.editing) inp.value = rwOra(rewind.t, true);
-    rwAggiornaEtichetta();
-}
-
-function rwVaiA(t) {
-    rewind.t = Math.min(Math.max(t, rewind.min), rewind.max);
-    rewind.dirty = true;
-    rwDisegna();
-    clearTimeout(rewind.dt);
-    rewind.dt = setTimeout(() => rwEnsure(rewind.t, 2), 120);   // niente raffica di richieste mentre si trascina
-}
-
-function rwConfermaOra() {
-    const inp = document.getElementById('bv-rw-time');
-    rewind.editing = false;
-    const p = rwParseOra(inp.value);
-    if (p) rwVaiA(romeToUnix(rewind.date, p.h, p.m, p.s));
-    else rwAggiornaUI();                                         // non valido: torna all'ora attuale
-}
-
-// ---------------------------------------------------------------- calendario
-function rwApriCal() {
-    const [y, m] = rewind.date.split('-').map(Number);
-    rewind.cal = { y, m: m - 1 };
-    rwDisegnaCal();
-    document.getElementById('bv-rw-cal-modal').classList.add('active');
-    lockBateoLiveMap();
-}
-function rwChiudiCal() {
-    const el = document.getElementById('bv-rw-cal-modal');
-    if (el && el.classList.contains('active')) { el.classList.remove('active'); unlockBateoLiveMap(); }
-}
-function rwDisegnaCal() {
-    const { y, m } = rewind.cal;
-    const mesi = [...rewind.giorni.keys()].map(k => k.slice(0, 7)).sort();
-    const cur = `${y}-${pad2(m + 1)}`;
-    document.getElementById('bv-rw-cal-prev').disabled = !(mesi[0] < cur);
-    document.getElementById('bv-rw-cal-next').disabled = !(mesi[mesi.length - 1] > cur);
-    const titolo = new Date(y, m, 1).toLocaleDateString('it-IT', { month: 'long', year: 'numeric' });
-    document.getElementById('bv-rw-cal-title').textContent = titolo.charAt(0).toUpperCase() + titolo.slice(1);
-    const celle = rwCalGriglia(y, m, new Set(rewind.giorni.keys()), rewind.date);
-    document.getElementById('bv-rw-cal-grid').innerHTML = celle.map(c => c
-        ? `<button type="button" class="bv-rw-day${c.has ? ' has' : ''}${c.sel ? ' sel' : ''}" data-day="${c.key}"${c.has ? '' : ' disabled'}>${c.d}</button>`
-        : '<span></span>').join('');
-}
-
-// ---------------------------------------------------------------- dettaglio battello (dallo storico)
-// ---- Pannello unità in rewind: segue il tempo che scorre ----
-// Tiene i dati della corsa e ridisegna le fermate (passate / in sosta / prossima) a ogni cambio di stato;
-// se l'unità passa a una corsa successiva, carica da sola quella nuova.
-let rewindBarca = null;
-
-function rwScegliCorsa(corse, t) {
-    let corsa = corse.find(c => c.first - 600 <= t && t <= c.last + 600);
-    if (!corsa) corsa = [...corse].reverse().find(c => c.first <= t);
-    return corsa || null;
-}
-
-function rwBarcaAncora(d) {
-    return rewindBarca === d && rewind.attivo && activeSelection && activeSelection.type === 'rewind' && activeSelection.id === d.id;
-}
-
-function rwBarcaIntestazione(d) {
-    const det = d.det;
-    const lineaFinale = (det && det.line) || d.linea;
-    const nome = d.nomeUnita || (det && det.boatLabel) || null;
-    return {
-        titolo: nome || `Linea ${lineaFinale}`,
-        badge: bvDotLinea(lineaFinale, rewind.boats.get(d.id)),
-        sub: `${nome ? `Linea ${lineaFinale} · ` : ''}Rewind alle ${rwOra(rewind.t, true)}`
-    };
-}
-
-function rwRenderBarca(forza = false) {
-    const d = rewindBarca;
-    if (!d || !d.det) return;
-    const t = rewind.t, det = d.det;
-
-    let primo = true;
-    const righe = det.stops.map(s => {
-        const dep = s.departure, arr = s.arrival;
-        const passata = dep !== null && dep <= t;
-        const inSosta = !passata && arr <= t;
-        const stato = passata ? 'PASSED' : (inSosta ? 'CURRENT' : 'FUTURE');
-        const extra = (!passata && primo && !inSosta) ? ' prossima' : '';
-        if (!passata) primo = false;
-        return { s, dep, arr, stato, extra };
-    });
-    const firma = righe.map(r => r.stato[0] + (r.extra ? 'n' : '')).join('');
-    const intest = rwBarcaIntestazione(d);
-
-    // stesso stato di prima: si aggiorna solo l'orario del rewind nel sottotitolo
-    if (!forza && firma === d.firma) {
-        const sub = document.getElementById('bv-drawer-sub');
-        if (sub && d.subTxt !== intest.sub) { sub.textContent = intest.sub; d.subTxt = intest.sub; }
-        return;
-    }
-
-    // se la fermata corrente era in vista, dopo l'aggiornamento la lista la segue; se hai scorso altrove non ti sposta
-    const content = document.getElementById('bv-drawer-content');
-    let segui = false;
-    if (!forza && d.firma && content) {
-        const vecchio = content.querySelector('.bv-st.corrente, .bv-st.prossima');
-        if (vecchio) {
-            const r = vecchio.getBoundingClientRect(), c = content.getBoundingClientRect();
-            segui = r.bottom > c.top && r.top < c.bottom;
-        }
-    }
-
-    let html = `<div class="bv-timeline-title">Passaggi registrati</div><div class="bv-tl">`;
-    righe.forEach(({ s, dep, arr, stato, extra }) => {
-        const orari = bvRigaOrario('Programmato', `<b class="bv-st-main">${rwOra(s.scheduled)}</b>`)
-            + bvRigaOrario('Arrivo', `<b class="bv-st-main">${rwOra(arr)}</b>`)
-            + (dep !== null ? bvRigaOrario('Partenza', `<b class="bv-st-main">${rwOra(dep)}</b>`) : '');
-        html += bvRigaFermata(stato, extra, s.stopName || s.stopId, orari, getDelayBadge(s.delay));
-    });
-    html += `</div>`;
-    const riepilogo = det.headsign ? bvRiepilogo('Destinazione', det.headsign) : '';
-
-    openBateoLiveDrawer(intest.titolo, html, { badge: intest.badge, sub: intest.sub, pinned: riepilogo, focusKey: `rw-${d.id}-${d.trip}` });
-    d.firma = firma;
-    d.subTxt = intest.sub;
-
-    if (segui && content) {
-        const nuovo = content.querySelector('.bv-st.corrente, .bv-st.prossima');
-        if (nuovo) {
-            const dy = nuovo.getBoundingClientRect().top - content.getBoundingClientRect().top;
-            content.scrollTo({ top: content.scrollTop + dy - content.clientHeight / 3, behavior: 'smooth' });
-        }
-    }
-}
-
-async function rwCaricaCorsaBarca(d, corsa) {
-    d.caricando = true;
-    try {
-        const r = await fetch(`${API_URL}/api/history/${d.date}/trip/${encodeURIComponent(corsa.trip)}`);
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        const det = await r.json();
-        if (!rwBarcaAncora(d)) return;
-        d.trip = corsa.trip; d.det = det; d.firma = ''; d.caricando = false;
-        rwRenderBarca(true);
-    } catch (e) {
-        console.error('Rewind: dettaglio battello', e);
-        d.caricando = false; d.errore = true;
-        if (rwBarcaAncora(d)) {
-            const i = rwBarcaIntestazione(d);
-            openBateoLiveDrawer(i.titolo, '<p class="bv-empty err">Impossibile caricare il dettaglio.</p>', { badge: i.badge, sub: i.sub });
-        }
-    }
-}
-
-// chiamata a ogni ridisegno del rewind (tempo che scorre, barra trascinata, cambio giorno)
-function rwAggiornaBarca() {
-    const d = rewindBarca;
-    if (!d) return;
-    if (!rwBarcaAncora(d) || rewind.date !== d.date) {
-        if (rewind.attivo && rewind.date !== d.date && rwBarcaAncora(d)) closeBateoLiveDrawer();
-        rewindBarca = null;
-        return;
-    }
-    if (d.caricando || d.errore) return;
-    const nuova = rwScegliCorsa(d.corse, rewind.t);
-    if (nuova && nuova.trip !== d.trip) { rwCaricaCorsaBarca(d, nuova); return; }
-    rwRenderBarca();
-}
-
-async function rwApriBarca(id) {
-    const b = rewind.boats.get(id);
-    activeSelection = { type: 'rewind', id };
-    const linea = b ? b.line : '-';
-    // Nome dell'unità: dallo storico del server, altrimenti dall'elenco live (la flotta è la stessa)
-    const nomeUnita = (b && b.label) || (globalBoats.find(x => x.id === id) || {}).label || null;
-    const d = rewindBarca = { id, date: rewind.date, linea, nomeUnita, corse: [], trip: null, det: null, firma: '', subTxt: '', caricando: true, errore: false };
-    const i0 = rwBarcaIntestazione(d);
-    openBateoLiveDrawer(i0.titolo, '<p class="bv-empty">Caricamento…</p>', { badge: i0.badge, sub: i0.sub });
-    try {
-        const r1 = await fetch(`${API_URL}/api/history/${d.date}/trips?boat=${encodeURIComponent(id)}`);
-        if (!r1.ok) throw new Error('HTTP ' + r1.status);
-        d.corse = await r1.json();
-        if (!rwBarcaAncora(d)) return;
-        const corsa = rwScegliCorsa(d.corse, rewind.t);
-        if (!corsa) {
-            // nessuna corsa adesso: se il tempo scorre fino a una corsa, il pannello si riempie da solo
-            d.caricando = false;
-            const i = rwBarcaIntestazione(d);
-            openBateoLiveDrawer(i.titolo, '<p class="bv-empty">Nessuna corsa registrata per questa unità in questo momento.</p>', { badge: i.badge, sub: i.sub });
-            return;
-        }
-        await rwCaricaCorsaBarca(d, corsa);
-    } catch (e) {
-        console.error('Rewind: dettaglio battello', e);
-        d.caricando = false; d.errore = true;
-        if (rwBarcaAncora(d)) {
-            const i = rwBarcaIntestazione(d);
-            openBateoLiveDrawer(i.titolo, '<p class="bv-empty err">Impossibile caricare il dettaglio.</p>', { badge: i.badge, sub: i.sub });
-        }
-    }
-}
-
-// ---------------------------------------------------------------- collegamento dei controlli
-function initRewindUI() {
-    const $ = (id) => document.getElementById(id);
-    $('bv-rw-datebar').addEventListener('click', rwApriCal);
-    $('bv-rw-cal-modal').addEventListener('click', (e) => { if (e.target === e.currentTarget) rwChiudiCal(); });
-    $('bv-rw-cal-prev').addEventListener('click', () => { rewind.cal.m--; if (rewind.cal.m < 0) { rewind.cal.m = 11; rewind.cal.y--; } rwDisegnaCal(); });
-    $('bv-rw-cal-next').addEventListener('click', () => { rewind.cal.m++; if (rewind.cal.m > 11) { rewind.cal.m = 0; rewind.cal.y++; } rwDisegnaCal(); });
-    $('bv-rw-cal-grid').addEventListener('click', (e) => {
-        const b = e.target.closest('button[data-day]');
-        if (!b || b.disabled) return;
-        rwChiudiCal();
-        if (b.dataset.day !== rewind.date) { closeBateoLiveDrawer(); rwImpostaGiorno(b.dataset.day); }
-    });
-
-    $('bv-rw-play').addEventListener('click', () => {
-        if (!rewind.playing && rewind.t >= rewind.max - 1) rewind.t = rewind.min;   // a fine corsa Play riparte dall'inizio
-        rewind.errore = false;
-        rwSetPlaying(!rewind.playing);
-        if (rewind.playing) rwEnsure(rewind.t, 2);
-        rwAggiornaEtichetta();
-    });
-    const cambiaVelocita = (d) => {
-        rewind.speedIdx = Math.min(RW_VELOCITA.length - 1, Math.max(0, rewind.speedIdx + d));
-        rewind.speed = RW_VELOCITA[rewind.speedIdx];
-        rwAggiornaEtichetta();
-    };
-    $('bv-rw-slower').addEventListener('click', () => cambiaVelocita(-1));
-    $('bv-rw-faster').addEventListener('click', () => cambiaVelocita(1));
-
-    const range = $('bv-rw-range');
-    range.addEventListener('pointerdown', () => { rewind.dragging = true; });
-    const finePressione = () => { if (rewind.dragging) { rewind.dragging = false; rwEnsure(rewind.t, 2); } };
-    window.addEventListener('pointerup', finePressione);
-    window.addEventListener('pointercancel', finePressione);
-    range.addEventListener('input', () => rwVaiA(rewind.min + Number(range.value)));
-
-    const inp = $('bv-rw-time');
-    inp.addEventListener('focus', () => { rewind.editing = true; rwSetPlaying(false); setTimeout(() => inp.select(), 0); });
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); inp.blur(); } });
-    inp.addEventListener('blur', rwConfermaOra);
-}
-
-export const _test = { hhmm, rwParseOra, rwPosizione, rwUnisci, romeToUnix, rwOra, rwCalGriglia };
+export const _test = { hhmm };
