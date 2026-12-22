@@ -962,6 +962,9 @@ export function initUIBateoLive() {
             <div id="bv-fab-layers" class="bv-fab" onclick="apriStileMappaModal()" title="Stile mappa e livelli">
                 <i class="fa-solid fa-layer-group"></i>
             <span class="bv-fab-lbl">Stile mappa</span></div>
+            <div id="bv-fab-meteo" class="bv-fab" onclick="apriBvMeteo()" role="button" title="Meteo e maree" aria-label="Meteo e maree">
+                <i class="fa-solid fa-cloud-sun"></i>
+            <span class="bv-fab-lbl">Meteo</span></div>
             <div id="bv-fab-settings" class="bv-fab" onclick="apriImpostazioniModal()" role="button" title="Impostazioni" aria-label="Impostazioni">
                 <i class="fa-solid fa-gear"></i>
             <span class="bv-fab-lbl">Impostazioni</span></div>
@@ -1111,6 +1114,7 @@ export function initUIBateoLive() {
     window.toggleBvMapRotation = toggleBvMapRotation;
     window.apriStileMappaModal = apriStileMappaModal;
     window.apriImpostazioniModal = apriImpostazioniModal;
+    window.apriBvMeteo = apriBvMeteo;
     window.chiudiImpostazioniModal = chiudiImpostazioniModal;
     window.chiudiStileMappaModal = chiudiStileMappaModal;
     window.impostaStileMappa = impostaStileMappa;
@@ -1331,6 +1335,17 @@ function bvMessaggioHud(testo, ms = 2500) {
 }
 
 // Finestra "Stile mappa": base (OpenStreetMap / satellitare) e, sotto, le opzioni dei livelli (chiuse di base)
+// Modulo Meteo e Maree: caricato solo al primo utilizzo
+async function apriBvMeteo() {
+    try {
+        const { apriMeteo } = await import('./meteo.js');
+        apriMeteo(document.getElementById('modal-bateolive-main').classList.contains('bv-dark'));
+    } catch (e) {
+        console.error('Meteo: modulo non caricato', e);
+        bvMessaggioHud('Meteo non disponibile');
+    }
+}
+
 function apriImpostazioniModal() {
     bvMostraPrefGps();
     const m = document.getElementById('bv-imp-modal');
@@ -1901,6 +1916,8 @@ function unlockBateoLiveMap() {
 }
 
 function chiudiBateoLive() {
+    const meteo = document.getElementById('modal-meteo-main');
+    if (meteo) meteo.style.display = 'none';
     document.getElementById('modal-bateolive-main').style.display = 'none';
     closeBateoLiveDrawer();
     segnaliCaricati = false;   // alla prossima apertura si rilegge l'elenco dei segnali
