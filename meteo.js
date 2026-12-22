@@ -1444,6 +1444,11 @@ function formattaDettaglioRecord(tipo, rec) {
     }
 }
 
+// La marea mostrata è sempre quella di Punta Salute Canal Grande, anche con il GPS attivo
+function trovaMareaRiferimento(records) {
+    return records.find((r) => /salute.*(canal\s*grande|c\.?\s*grande|\bcg\b)/i.test(r.stazione)) || null;
+}
+
 function renderSensoriPrincipali() {
     const statusEl = document.getElementById("meteo-marine-status");
     const heroEl = document.getElementById("meteo-marine-hero");
@@ -1461,7 +1466,7 @@ function renderSensoriPrincipali() {
     const idx = statoModulo.sensoriNormalizzati;
 
     // Hero 1: Marea più vicina
-    const recMarea = (idx.marea || [])[0] || null;
+    const recMarea = trovaMareaRiferimento(idx.marea || []);
     const detMarea = formattaDettaglioRecord("marea", recMarea);
     let arrowMareaHtml = "";
     if (recMarea?.andamento && Number.isFinite(Number(recMarea.andamento.deltaCm)) && recMarea.andamento.direzione !== "non disponibile") {
@@ -1507,7 +1512,6 @@ function renderSensoriPrincipali() {
                 <span>${detMarea.principale} <small style="font-size:15px; font-weight:700; color:var(--text-muted);">${detMarea.unita}</small></span>
             </div>
             <div class="meteo-card-sub" style="text-align:center;">${esc(detMarea.sub)}</div>
-            ${renderFooter(recMarea)}
         </button>
 
         <button type="button" class="meteo-clickable-card hero" onclick="window.apriTutteStazioniMeteo('vento')">
